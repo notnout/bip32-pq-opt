@@ -21,10 +21,12 @@ use crate::gadget_sha::{
 };
 use crate::koala::Fp;
 use crate::r1cs::{ConstraintSystem, LinearComb, Var};
+use crate::rng::ZkRng;
 use crate::secp256k1::WindowedGTable8;
 use crate::sha::{bitcoin_seed_hmac_midstates, taptweak_midstate};
 use crate::spartan_whir::{
-    auto_whir_single_config, spartan_whir_prove, spartan_whir_verify, SpartanWhirStats,
+    auto_whir_single_config, spartan_whir_prove, spartan_whir_verify, zk_required_log_w,
+    SpartanWhirStats,
 };
 use crate::whir_opt::{Regime, SecurityModel, WhirCandidate};
 use std::time::Instant;
@@ -70,6 +72,16 @@ pub fn build_full_bip86_r1cs_with_binding(
     path: &[u32; 5],
     spend_v2: Option<&SpendBindingV2>,
     g_table: &WindowedGTable8,
+) -> (ConstraintSystem, Vec<u8>, Vec<Fp>) {
+    build_full_bip86_r1cs_internal(seed, path, spend_v2, g_table, true)
+}
+
+fn build_full_bip86_r1cs_internal(
+    seed: &[u8],
+    path: &[u32; 5],
+    spend_v2: Option<&SpendBindingV2>,
+    g_table: &WindowedGTable8,
+    randomize_r1cs_blinds: bool,
 ) -> (ConstraintSystem, Vec<u8>, Vec<Fp>) {
     // Derive ground-truth public 72-byte core claim, then extend to 112 bytes for Claim v2 if bound.
     let derived = derive_bip86_reference(seed, path);
@@ -263,6 +275,37 @@ pub fn build_full_bip86_r1cs_with_binding(
         cs.enforce_eq(LinearComb::var(q_x_be[i]), LinearComb::var(pub_vars[8 + i]));
     }
 
+    // 12. Zero-Knowledge R1CS Evaluation Blinding (24 block-triangular dummy rows):
+    //     - 8 rows `a_k * 0 = 0` (independent uniform F_p masking `v_a ∈ F_{p^4}`)
+    //     - 8 rows `0 * b_k = 0` (independent uniform F_p masking `v_b ∈ F_{p^4}`)
+    //     - 8 rows `1 * c_k = c_k` (independent uniform F_p masking `v_c ∈ F_{p^4}`)
+    //     Together form a full-rank block-triangular linear mask on `(v_a, v_b, v_c) ∈ F_{p^4}^3`
+    //     with failure probability < 3 / p^5 < 2^{-150} and zero impact on real-constraint soundness!
+    let mut r1cs_rng = if randomize_r1cs_blinds {
+        Some(ZkRng::from_os_entropy())
+    } else {
+        None
+    };
+    for _ in 0..8 {
+        let a_val = r1cs_rng.as_mut().map_or(Fp::ZERO, |r| r.next_fp());
+        let va = cs.alloc_witness(a_val);
+        cs.enforce(LinearComb::var(va), LinearComb::zero(), LinearComb::zero());
+    }
+    for _ in 0..8 {
+        let b_val = r1cs_rng.as_mut().map_or(Fp::ZERO, |r| r.next_fp());
+        let vb = cs.alloc_witness(b_val);
+        cs.enforce(LinearComb::zero(), LinearComb::var(vb), LinearComb::zero());
+    }
+    for _ in 0..8 {
+        let c_val = r1cs_rng.as_mut().map_or(Fp::ZERO, |r| r.next_fp());
+        let vc = cs.alloc_witness(c_val);
+        cs.enforce(
+            LinearComb::constant(Fp::ONE),
+            LinearComb::var(vc),
+            LinearComb::var(vc),
+        );
+    }
+
     (cs, journal, pub_inputs_fp)
 }
 
@@ -293,7 +336,8 @@ pub fn build_verifier_bip86_circuit_structure(
         input_index: 0,
     };
     let spend_opt = if claim_version == 2 { Some(&dummy_v2) } else { None };
-    let (cs, _, _) = build_full_bip86_r1cs_with_binding(&dummy_seed, &dummy_path, spend_opt, g_table);
+    let (cs, _, _) =
+        build_full_bip86_r1cs_internal(&dummy_seed, &dummy_path, spend_opt, g_table, false);
     cs
 }
 
@@ -312,21 +356,32 @@ pub fn run_full_bip86_e2e_benchmark(
     let (cs, journal_72, pub_inputs) = build_full_bip86_r1cs(&roasbeef_seed, &path0, g_table);
     let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
 
-    let num_priv = cs.z.len() - 1 - cs.num_pub;
-    let total_t = cs.total_table_rows();
-    let log_w = (num_priv + total_t).next_power_of_two().trailing_zeros();
+    let log_w = zk_required_log_w(&cs);
 
     let cap = if full_pow { None } else { Some(14) };
 
     // Profile 1: Strict 100-bit PQ-QROM Provable Johnson (full 256-bit SHA-256!)
     let (cfg_pq, cand_pq100) = auto_whir_single_config(
-        "bip86-e2e-pq100", log_w, Regime::JohnsonBound, SecurityModel::QuantumQROM, 100, 32, hw_sha256_mhps, 1800.0, cap,
+        "bip86-e2e-pq100", log_w, Regime::JohnsonBound, SecurityModel::QuantumQROM, 100, 32, hw_sha256_mhps, 2600.0, cap,
     );
     let (proof_pq, mut st_pq100) = spartan_whir_prove(&cs, &journal_72, &cfg_pq);
     let t_vpq = Instant::now();
     spartan_whir_verify(&cs, &journal_72, &pub_inputs, &cfg_pq, &proof_pq)
         .expect("COMPLETE END-TO-END BIP-86 PQ-QROM PROOF MUST VERIFY!");
     st_pq100.verify_ms = t_vpq.elapsed().as_secs_f64() * 1000.0;
+
+    // Zero-Knowledge Unlinkability Check: re-proving the EXACT same seed MUST produce
+    // a distinct Merkle root_w and distinct proof bytes while verifying cleanly!
+    let (cs_zk2, _, _) = build_full_bip86_r1cs(&roasbeef_seed, &path0, g_table);
+    let (proof_pq_2, _) = spartan_whir_prove(&cs_zk2, &journal_72, &cfg_pq);
+    assert_ne!(
+        &proof_pq[0..cfg_pq.digest_bytes],
+        &proof_pq_2[0..cfg_pq.digest_bytes],
+        "ZK unlinkability violation: two proofs of same seed produced identical root_w!"
+    );
+    assert_ne!(proof_pq, proof_pq_2, "ZK unlinkability violation: identical proof bytes!");
+    spartan_whir_verify(&cs, &journal_72, &pub_inputs, &cfg_pq, &proof_pq_2)
+        .expect("Second independent ZK proof of same seed MUST verify!");
 
     // Adversarial End-to-End Forgery Tests (4/4 MUST REJECT!)
     // 1. Forged Taproot Output Key K
@@ -365,7 +420,7 @@ pub fn run_full_bip86_e2e_benchmark(
 
     // Profile 2: Classical 128-bit Provable Johnson (full 256-bit SHA-256!)
     let (cfg_cl_j, cand_cl128_j) = auto_whir_single_config(
-        "bip86-e2e-cl128-j", log_w, Regime::JohnsonBound, SecurityModel::ClassicalROM, 128, 32, hw_sha256_mhps, 1800.0, cap,
+        "bip86-e2e-cl128-j", log_w, Regime::JohnsonBound, SecurityModel::ClassicalROM, 128, 32, hw_sha256_mhps, 2600.0, cap,
     );
     let (proof_cl_j, mut st_cl128_j) = spartan_whir_prove(&cs, &journal_72, &cfg_cl_j);
     let t_vclj = Instant::now();
@@ -375,7 +430,7 @@ pub fn run_full_bip86_e2e_benchmark(
 
     // Profile 3: Classical 128-bit Capacity (192-bit SHA-256)
     let (cfg_cap, cand_cl128_c) = auto_whir_single_config(
-        "bip86-e2e-cap128", log_w, Regime::CapacityBound, SecurityModel::ClassicalROM, 128, 24, hw_sha256_mhps, 1800.0, cap,
+        "bip86-e2e-cap128", log_w, Regime::CapacityBound, SecurityModel::ClassicalROM, 128, 24, hw_sha256_mhps, 2600.0, cap,
     );
     let (proof_cap, mut st_cl128_c) = spartan_whir_prove(&cs, &journal_72, &cfg_cap);
     let t_vcap = Instant::now();

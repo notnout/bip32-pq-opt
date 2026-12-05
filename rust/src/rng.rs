@@ -1,0 +1,123 @@
+//! Zero-Dependency Cryptographically Secure PRNG seeded from OS entropy (`/dev/urandom`)!
+//!
+//! Uses 256 bits of fresh OS entropy per prover invocation to key a hardware-accelerated
+//! SHA-256 CTR-DRBG, generating unbiased KoalaBear `Fp` and `Fp4` blinding values.
+
+use crate::koala::{Fp, Fp4, KOALA_P};
+use crate::sha_hw::sha256_compress_fast;
+use std::fs::File;
+use std::io::Read;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+pub struct ZkRng {
+    key: [u8; 32],
+    counter: u64,
+    buf: [u8; 32],
+    pos: usize,
+}
+
+impl ZkRng {
+    /// Seed a fresh CSPRNG from 32 bytes of OS entropy (`/dev/urandom`).
+    pub fn from_os_entropy() -> Self {
+        let mut key = [0u8; 32];
+        let mut f = File::open("/dev/urandom")
+            .expect("OS CSPRNG (/dev/urandom) is required for zero-knowledge blinding");
+        f.read_exact(&mut key)
+            .expect("failed to read 32 bytes from /dev/urandom");
+        // Mix high-resolution wall-clock nonce as defense-in-depth (never replaces OS entropy!)
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for (i, b) in nanos.to_le_bytes().iter().enumerate() {
+            key[i] ^= b;
+        }
+        Self {
+            key,
+            counter: 0,
+            buf: [0u8; 32],
+            pos: 32,
+        }
+    }
+
+    /// Derive an independent child stream (for multi-threaded blinding fill).
+    pub fn split_child(&mut self, stream_id: u64) -> Self {
+        let mut child_key = [0u8; 32];
+        for i in 0..32 {
+            child_key[i] = self.next_byte();
+        }
+        for (i, b) in stream_id.to_le_bytes().iter().enumerate() {
+            child_key[i] ^= b;
+        }
+        Self {
+            key: child_key,
+            counter: 0,
+            buf: [0u8; 32],
+            pos: 32,
+        }
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        let mut block = [0u8; 64];
+        block[0..32].copy_from_slice(&self.key);
+        block[32..40].copy_from_slice(&self.counter.to_le_bytes());
+        block[40] = 0x80;
+        block[62] = 0x01;
+        block[63] = 0x40; // 40 bytes = 320 bits
+        let mut st = SHA256_IV;
+        sha256_compress_fast(&mut st, &block);
+        for i in 0..8 {
+            self.buf[4 * i..4 * i + 4].copy_from_slice(&st[i].to_be_bytes());
+        }
+        self.counter = self.counter.wrapping_add(1);
+        self.pos = 0;
+    }
+
+    #[inline]
+    fn next_byte(&mut self) -> u8 {
+        if self.pos >= 32 {
+            self.refill();
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        b
+    }
+
+    #[inline]
+    pub fn next_u32(&mut self) -> u32 {
+        if self.pos + 4 > 32 {
+            self.refill();
+        }
+        let v = u32::from_le_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
+        self.pos += 4;
+        v
+    }
+
+    /// Uniformly random KoalaBear `Fp` element via unbiased rejection sampling.
+    #[inline]
+    pub fn next_fp(&mut self) -> Fp {
+        loop {
+            let v = self.next_u32() & 0x7FFF_FFFF;
+            if v < KOALA_P {
+                return Fp(v);
+            }
+        }
+    }
+
+    /// Uniformly random KoalaBear `Fp4` element.
+    #[inline]
+    pub fn next_fp4(&mut self) -> Fp4 {
+        Fp4([
+            self.next_fp(),
+            self.next_fp(),
+            self.next_fp(),
+            self.next_fp(),
+        ])
+    }
+}

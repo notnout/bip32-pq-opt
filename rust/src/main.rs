@@ -9,6 +9,7 @@ mod gadget_sha;
 mod koala;
 mod octopus_merkle;
 mod r1cs;
+mod rng;
 mod secp256k1;
 mod sha;
 mod sha_hw;
@@ -235,11 +236,11 @@ fn main() {
         real_pq100_bytes = real_res[0].proof_bytes;
     }
 
-    // 7. M1.2a Spartan-WHIR + LogUp Engine Self-Test
+    // 7. M1.2a Zero-Knowledge Spartan-WHIR + LogUp Engine Self-Test
     let sw_st = spartan_whir::run_spartan_logup_selftest(hw_mhps);
     println!(
-        "\n=== [C] Spartan-WHIR + LogUp Engine Self-Test (Sparse-Base4 XOR/Maj + R1CS) ===\n  PASS! prove={:.1}ms | verify={:.3}ms | proof={} B | 3/3 forgery tests REJECTED",
-        sw_st.prove_ms, sw_st.verify_ms, sw_st.total_proof_bytes
+        "\n=== [C] Zero-Knowledge Spartan-WHIR + LogUp Engine Self-Test (CFS17 + Cyclic LogUp + Poly Blinding) ===\n  PASS! prove={:.1}ms | verify={:.3}ms | proof={} B | zk_blinds={} | ZK unlinkability + 3/3 forgery tests PASS",
+        sw_st.prove_ms, sw_st.verify_ms, sw_st.total_proof_bytes, sw_st.zk_blind_slots
     );
 
     // 8. M1.2 COMPLETE END-TO-END BIP-86 TAPROOT (`m/86'/0'/0'/0/0`) BATCHED-2 WHIR PROVER & VERIFIER!
@@ -255,15 +256,15 @@ fn main() {
 
     if run_e2e {
         println!(
-            "\n=== [D] COMPLETE END-TO-END BIP-86 TAPROOT ZK PROOF (22 SHA-512 + 2 SHA-256 + 133 secp256k1 11b CHORDS + 4-ARY LOGUP-GKR + SINGLE-POLY WHIR!) ==="
+            "\n=== [D] COMPLETE END-TO-END ZERO-KNOWLEDGE BIP-86 TAPROOT PROOF (CFS17 MASKED SC + 4-ARY LOGUP-GKR + BLINDED SINGLE-POLY WHIR!) ==="
         );
         let res = bip86_full_circuit::run_full_bip86_e2e_benchmark(&g_table, hw_mhps, full_pow);
         let st_pq = &res.st_pq100;
         let st_clj = &res.st_cl128_j;
         let st_cap = &res.st_cl128_c;
         println!(
-            "  Circuit Size : {} R1CS constraints | {} priv vars | {} LogUp lookups | {} table rows | log_w={} | {} GKR layers (built in {:.1} ms)",
-            st_pq.num_constraints, st_pq.num_priv_vars, st_pq.num_lookups, st_pq.num_table_rows, st_pq.log_w, st_pq.gkr_layers, res.build_ms
+            "  Circuit Size : {} R1CS constraints | {} priv vars | {} LogUp lookups | {} table rows | log_w={} ({} ZK blinds) | {} GKR layers (built in {:.1} ms)",
+            st_pq.num_constraints, st_pq.num_priv_vars, st_pq.num_lookups, st_pq.num_table_rows, st_pq.log_w, st_pq.zk_blind_slots, st_pq.gkr_layers, res.build_ms
         );
         let pow_tag = if full_pow { "FULL PoW" } else { "fast-loop pow<=14" };
         let fmt_sched = |c: &WhirCandidate| -> String {
@@ -300,7 +301,7 @@ fn main() {
                 30.0 / st.verify_ms.max(0.001)
             );
         }
-        println!("  End-to-End Forgery Tests : 5/5 REJECTED (forged key K, forged path commit C, tampered GKR/SC, tampered WHIR, forged BIP-341 sighash v2) + witness-oblivious verifier + 64B BIP-86 PASS");
+        println!("  End-to-End Security Tests: 5/5 forgeries REJECTED + ZK unlinkability PASS (distinct roots & proofs on same seed) + witness-oblivious verifier + 64B BIP-86 PASS");
 
         e2e_pq_bytes = st_pq.total_proof_bytes;
         e2e_pq_ms = st_pq.prove_ms;

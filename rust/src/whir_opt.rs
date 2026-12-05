@@ -80,6 +80,19 @@ impl WhirCandidate {
     }
 }
 
+/// Conservative per-round soundness margin accounting for:
+/// 1. Multi-round union bound (`ceil(log2(R))` bits across `R` WHIR rounds)
+/// 2. Johnson list-decoding proximity-radius slack `η` (`+1` bit for `JohnsonBound`)
+#[inline]
+pub fn round_soundness_margin(num_rounds: usize, regime: Regime) -> u32 {
+    let union_bits = num_rounds.max(1).next_power_of_two().trailing_zeros();
+    let slack_bits = match regime {
+        Regime::JohnsonBound => 1,
+        Regime::CapacityBound => 0,
+    };
+    union_bits + slack_bits
+}
+
 /// Minimum integer query count `q` satisfying the EXACT Lean 4 soundness inequality:
 /// - Capacity: `2^req <= (2^r)^q`  <=>  `req <= r * q`
 /// - Johnson:  `2^(2*req) <= (2^r)^q` <=> `2 * req <= r * q`
@@ -179,7 +192,8 @@ fn evaluate_exact_wire(
         return None;
     }
     let final_vars = num_vars - total_folded;
-    if final_vars < 3 || final_vars > 8 {
+    let min_final_vars = if num_vars >= 18 { 6 } else { 3 };
+    if final_vars < min_final_vars || final_vars > 8 {
         return None;
     }
 
@@ -209,7 +223,8 @@ fn evaluate_exact_wire(
         if merkle_height < 6 {
             return None;
         }
-        let queries = min_queries_exact(regime, model, inv_r_log2, pow_bits[r], target_bits);
+        let eff_target = target_bits + round_soundness_margin(n_rounds, regime);
+        let queries = min_queries_exact(regime, model, inv_r_log2, pow_bits[r], eff_target);
         if (queries as usize) * 4 >= (1usize << merkle_height) {
             return None;
         }
@@ -512,12 +527,13 @@ pub fn render_lean_cert(named_cands: &[(&str, &WhirCandidate)]) -> String {
             "/-- `{}` | {} | {} B exp / {} B worst | ~{:.1} ms est prover -/\n",
             ident, c.name, c.total_bytes_expected, c.total_bytes_worst, c.est_prover_ms
         ));
+        let eff_target = c.target_bits + round_soundness_margin(c.rounds.len(), c.regime);
         out.push_str(&format!("def {} : List WhirRoundSpec :=\n", ident));
         for (i, r) in c.rounds.iter().enumerate() {
             let prefix = if i == 0 { "  [ " } else { "  , " };
             out.push_str(&format!(
                 "{}{{ invRate := 2 ^ {}, queries := {}, powBits := {}, targetBits := {} }}\n",
-                prefix, r.inv_rate_log2, r.queries, r.pow_bits, c.target_bits
+                prefix, r.inv_rate_log2, r.queries, r.pow_bits, eff_target
             ));
         }
         out.push_str("  ]\n\n");

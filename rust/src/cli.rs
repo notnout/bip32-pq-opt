@@ -12,9 +12,12 @@ use crate::bip86_full_circuit::{
 };
 use crate::koala::Fp;
 use crate::secp256k1::WindowedGTable8;
-use crate::spartan_whir::{auto_whir_single_config, spartan_whir_prove, spartan_whir_verify};
-use crate::whir_opt::{min_queries_exact, Regime, SecurityModel};
+use crate::spartan_whir::{
+    auto_whir_single_config, spartan_whir_prove, spartan_whir_verify, zk_required_log_w,
+};
+use crate::whir_opt::{min_queries_exact, round_soundness_margin, Regime, SecurityModel};
 use crate::whir_pcs::WhirConfig;
+use std::collections::BTreeMap;
 use std::fs;
 use std::process;
 use std::time::Instant;
@@ -35,7 +38,7 @@ fn parse_profile(name: &str) -> Result<ProfileSpec, String> {
     match name {
         "pq100" | "pq100-johnson" => Ok(ProfileSpec {
             name: "pq100",
-            description: "100-bit PQ-QROM Provable Johnson Bound (256-bit SHA-256)",
+            description: "100-bit PQ-QROM query-round Johnson bound + union margin (256-bit SHA-256, ~105.7-bit F_p^4 field soundness, true ZK)",
             regime: Regime::JohnsonBound,
             model: SecurityModel::QuantumQROM,
             target_bits: 100,
@@ -43,7 +46,7 @@ fn parse_profile(name: &str) -> Result<ProfileSpec, String> {
         }),
         "cl128" | "cl128-johnson" => Ok(ProfileSpec {
             name: "cl128",
-            description: "128-bit Classical ROM Provable Johnson Bound (256-bit SHA-256)",
+            description: "128-bit Classical ROM query-round Johnson bound + union margin (256-bit SHA-256, ~105.7-bit F_p^4 field soundness, true ZK)",
             regime: Regime::JohnsonBound,
             model: SecurityModel::ClassicalROM,
             target_bits: 128,
@@ -51,7 +54,7 @@ fn parse_profile(name: &str) -> Result<ProfileSpec, String> {
         }),
         "cap128" | "cl128-capacity" => Ok(ProfileSpec {
             name: "cap128",
-            description: "128-bit Classical ROM Capacity Bound (192-bit SHA-256)",
+            description: "128-bit Classical ROM query-round Capacity bound + union margin (192-bit SHA-256, ~105.7-bit F_p^4 field soundness, true ZK)",
             regime: Regime::CapacityBound,
             model: SecurityModel::ClassicalROM,
             target_bits: 128,
@@ -158,7 +161,7 @@ fn render_claim_json(
     let mut s = String::new();
     s.push_str("{\n");
     s.push_str(&format!("  \"schema_version\": {},\n", claim_version));
-    s.push_str("  \"prover_system\": \"bip32-pq-opt/spartan-logup-gkr-whir-v4\",\n");
+    s.push_str("  \"prover_system\": \"bip32-pq-opt/zk-spartan-logup-gkr-whir-v5\",\n");
     s.push_str(&format!("  \"security_profile\": \"{}\",\n", profile.name));
     s.push_str(&format!("  \"security_description\": \"{}\",\n", profile.description));
     s.push_str(&format!("  \"claim_version\": {},\n", claim_version));
@@ -175,7 +178,7 @@ fn render_claim_json(
     s.push_str(&format!("  \"journal_hex\": \"{}\",\n", journal_hex));
     s.push_str(&format!("  \"journal_size_bytes\": {},\n", journal.len()));
     s.push_str(&format!("  \"proof_seal_bytes\": {},\n", proof_bytes));
-    s.push_str("  \"receipt_encoding\": \"raw-spartan-gkr-whir-v4\",\n");
+    s.push_str("  \"receipt_encoding\": \"raw-zk-spartan-gkr-whir-v5\",\n");
     s.push_str(&format!("  \"whir_num_vars\": {},\n", cfg.num_vars));
     s.push_str(&format!("  \"whir_digest_bytes\": {},\n", cfg.digest_bytes));
     s.push_str(&format!("  \"whir_ood_samples\": {},\n", cfg.ood_samples));
@@ -187,46 +190,313 @@ fn render_claim_json(
     s
 }
 
-/// Minimal strict extractor for flat JSON keys emitted by `render_claim_json` (zero dependencies).
-fn json_extract_raw(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let val = rest[colon + 1..].trim_start();
-    if let Some(stripped) = val.strip_prefix('"') {
-        let end = stripped.find('"')?;
-        Some(stripped[..end].to_string())
-    } else if val.starts_with('[') {
-        let end = val.find(']')?;
-        Some(val[..=end].to_string())
-    } else {
-        let end = val.find(|c: char| c == ',' || c == '}' || c == '\n' || c == '\r').unwrap_or(val.len());
-        Some(val[..end].trim().to_string())
+// ============================================================================
+// Strict Zero-Dependency RFC-8259 Recursive-Descent JSON Parser
+// Rejects duplicate keys, embedded-key spoofing, invalid escapes, type mismatches,
+// excessive nesting, and trailing bytes!
+// ============================================================================
+
+#[derive(Debug)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    Str(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_root_object(input: &'a str) -> Result<BTreeMap<String, JsonValue>, String> {
+        let mut p = Self::new(input);
+        p.skip_ws();
+        let val = p.parse_value(0)?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(format!("trailing bytes in claim.json at offset {}", p.pos));
+        }
+        match val {
+            JsonValue::Object(map) => Ok(map),
+            _ => Err("claim.json root must be a JSON object".into()),
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > 32 {
+            return Err("JSON nesting depth limit exceeded".into());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'"') => self.parse_string().map(JsonValue::Str),
+            Some(b't') => {
+                self.expect_literal(b"true")?;
+                Ok(JsonValue::Bool(true))
+            }
+            Some(b'f') => {
+                self.expect_literal(b"false")?;
+                Ok(JsonValue::Bool(false))
+            }
+            Some(b'n') => {
+                self.expect_literal(b"null")?;
+                Ok(JsonValue::Null)
+            }
+            Some(b'-') | Some(b'0'..=b'9') => self.parse_number().map(JsonValue::Number),
+            Some(ch) => Err(format!(
+                "unexpected byte '{}' (0x{:02x}) at offset {}",
+                ch as char, ch, self.pos
+            )),
+            None => Err("unexpected EOF in claim.json".into()),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("invalid JSON literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected JSON object key string at offset {}", self.pos));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' after key '{}' at offset {}", key, self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            if map.insert(key.clone(), val).is_some() {
+                return Err(format!("duplicate JSON key '{}' in claim.json", key));
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(map));
+                }
+                _ => return Err(format!("expected ',' or '}}' in JSON object at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            let val = self.parse_value(depth)?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(format!("expected ',' or ']' in JSON array at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // opening '"'
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    if self.pos >= self.bytes.len() {
+                        return Err("unterminated escape sequence in JSON string".into());
+                    }
+                    let esc = self.bytes[self.pos];
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0C'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err("truncated \\uXXXX escape in JSON string".into());
+                            }
+                            let hex_s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|_| "invalid UTF-8 in \\u escape".to_string())?;
+                            let code = u16::from_str_radix(hex_s, 16)
+                                .map_err(|_| format!("invalid \\u escape '{}'", hex_s))?;
+                            self.pos += 4;
+                            let ch = char::from_u32(code as u32)
+                                .ok_or_else(|| format!("unsupported UTF-16 surrogate \\u{:04x}", code))?;
+                            out.push(ch);
+                        }
+                        _ => return Err(format!("invalid JSON escape '\\{}'", esc as char)),
+                    }
+                }
+                0x00..=0x1F => {
+                    return Err(format!("unescaped control byte 0x{:02x} in JSON string", b));
+                }
+                _ => {
+                    // Valid UTF-8 slice: since `input` was `&str`, back up 1 byte and decode a full char!
+                    self.pos -= 1;
+                    let s = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    let ch = s.chars().next().ok_or("unexpected EOF in JSON string")?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn parse_number(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid JSON number at offset {}", start)),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("invalid JSON fraction at offset {}", self.pos));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("invalid JSON exponent at offset {}", self.pos));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Ok(std::str::from_utf8(&self.bytes[start..self.pos])
+            .unwrap()
+            .to_string())
     }
 }
 
-fn json_req_str(json: &str, key: &str) -> Result<String, String> {
-    json_extract_raw(json, key).ok_or_else(|| format!("claim.json missing key '{}'", key))
+fn json_req_str<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str) -> Result<&'a str, String> {
+    match obj.get(key) {
+        Some(JsonValue::Str(s)) => Ok(s.as_str()),
+        Some(_) => Err(format!("claim.json key '{}' must be a JSON string", key)),
+        None => Err(format!("claim.json missing key '{}'", key)),
+    }
 }
 
-fn json_req_u32(json: &str, key: &str) -> Result<u32, String> {
-    json_req_str(json, key)?
-        .parse::<u32>()
-        .map_err(|_| format!("claim.json invalid u32 for '{}'", key))
+fn json_req_bool(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<bool, String> {
+    match obj.get(key) {
+        Some(JsonValue::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("claim.json key '{}' must be a JSON boolean", key)),
+        None => Err(format!("claim.json missing key '{}'", key)),
+    }
 }
 
-fn json_req_u32_vec(json: &str, key: &str) -> Result<Vec<u32>, String> {
-    let raw = json_req_str(json, key)?;
-    let inner = raw
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| format!("claim.json expected array for '{}'", key))?;
-    let mut out = Vec::new();
-    for item in inner.split(',') {
-        let t = item.trim();
-        if t.is_empty() { continue; }
-        out.push(t.parse::<u32>().map_err(|_| format!("claim.json invalid array int '{}'", t))?);
+fn json_req_u32(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<u32, String> {
+    match obj.get(key) {
+        Some(JsonValue::Number(n)) => {
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("claim.json key '{}' must be a non-negative integer, got '{}'", key, n));
+            }
+            n.parse::<u32>()
+                .map_err(|_| format!("claim.json integer out of u32 range for '{}': {}", key, n))
+        }
+        Some(_) => Err(format!("claim.json key '{}' must be a JSON integer", key)),
+        None => Err(format!("claim.json missing key '{}'", key)),
+    }
+}
+
+fn json_req_u32_vec(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<Vec<u32>, String> {
+    let arr = match obj.get(key) {
+        Some(JsonValue::Array(a)) => a,
+        Some(_) => Err(format!("claim.json key '{}' must be a JSON array", key))?,
+        None => Err(format!("claim.json missing key '{}'", key))?,
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item {
+            JsonValue::Number(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                out.push(
+                    n.parse::<u32>()
+                        .map_err(|_| format!("claim.json array integer out of u32 range in '{}'", key))?,
+                );
+            }
+            _ => {
+                return Err(format!(
+                    "claim.json array '{}' must contain only non-negative integers",
+                    key
+                ));
+            }
+        }
     }
     Ok(out)
 }
@@ -267,15 +537,19 @@ fn validate_whir_cfg_soundness(profile: ProfileSpec, cfg: &WhirConfig, expected_
         if r > 0 && dom >= prev_dom {
             return Err(format!("domain_log2 must strictly shrink at round {}", r));
         }
-        let min_q = min_queries_exact(profile.regime, profile.model, inv_r, pow, profile.target_bits);
+        let eff_target = profile.target_bits + round_soundness_margin(n_r, profile.regime);
+        let min_q = min_queries_exact(profile.regime, profile.model, inv_r, pow, eff_target);
         if q < min_q {
             return Err(format!(
-                "round {} queries {} < Lean soundness minimum {} (profile='{}', r={}, pow={})",
-                r, q, min_q, profile.name, inv_r, pow
+                "round {} queries {} < Lean soundness minimum {} (profile='{}', eff_target={}, r={}, pow={})",
+                r, q, min_q, profile.name, eff_target, inv_r, pow
             ));
         }
         prev_dom = dom;
         cur_vars -= k;
+    }
+    if cur_vars < 3 || cur_vars > 8 {
+        return Err(format!("invalid final_vars={} (must be in 3..=8)", cur_vars));
     }
     Ok(())
 }
@@ -290,10 +564,10 @@ pub fn print_usage() {
     println!("                     [--out-proof proof.bin] [--out-claim claim.json]");
     println!("  bip32-pq-opt verify --proof <proof.bin> --claim <claim.json>");
     println!();
-    println!("SECURITY PROFILES (all FULL PoW in prove/verify):");
-    println!("  pq100   100-bit PQ-QROM Provable Johnson Bound (256-bit SHA-256) [default, ~42.9 KB]");
-    println!("  cl128   128-bit Classical ROM Provable Johnson Bound (256-bit SHA-256) [~47.0 KB]");
-    println!("  cap128  128-bit Classical ROM Capacity Bound (192-bit SHA-256) [~27.1 KB]");
+    println!("SECURITY PROFILES (all FULL PoW + True Zero-Knowledge in prove/verify):");
+    println!("  pq100   100-bit PQ-QROM query-round Johnson bound + union margin (256-bit SHA-256) [default]");
+    println!("  cl128   128-bit Classical ROM query-round Johnson bound + union margin (256-bit SHA-256)");
+    println!("  cap128  128-bit Classical ROM query-round Capacity bound + union margin (192-bit SHA-256)");
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
@@ -351,9 +625,7 @@ pub fn run_prove_cmd(args: &[String], g_table: &WindowedGTable8, hw_mhps: f64) {
     let t_total = Instant::now();
     let (cs, journal, pub_inputs) =
         build_full_bip86_r1cs_with_binding(&seed, &path, spend_v2.as_ref(), g_table);
-    let num_priv = cs.z.len() - 1 - cs.num_pub;
-    let total_t = cs.total_table_rows();
-    let log_w = (num_priv + total_t).next_power_of_two().trailing_zeros();
+    let log_w = zk_required_log_w(&cs);
 
     // FULL PoW ALWAYS in CLI prove mode!
     let (cfg, _cand) = auto_whir_single_config(
@@ -364,7 +636,7 @@ pub fn run_prove_cmd(args: &[String], g_table: &WindowedGTable8, hw_mhps: f64) {
         profile.target_bits,
         profile.digest_bytes,
         hw_mhps,
-        1800.0,
+        2600.0,
         None,
     );
     let (proof, st) = spartan_whir_prove(&cs, &journal, &cfg);
@@ -444,27 +716,43 @@ pub fn run_verify_cmd(args: &[String], g_table: &WindowedGTable8) {
     });
 
     let res: Result<(String, u32, String, String, f64, f64), String> = (|| {
-        let profile_str = json_req_str(&claim_str, "security_profile")?;
-        let profile = parse_profile(&profile_str)?;
-        let claim_version = json_req_u32(&claim_str, "claim_version")?;
-        let claim_flags = json_req_u32(&claim_str, "claim_flags")?;
-        let seed_len = json_req_u32(&claim_str, "seed_len_bytes")? as usize;
+        let obj = JsonParser::parse_root_object(&claim_str)?;
+        let profile_str = json_req_str(&obj, "security_profile")?;
+        let profile = parse_profile(profile_str)?;
+        let claim_version = json_req_u32(&obj, "claim_version")?;
+        let claim_flags = json_req_u32(&obj, "claim_flags")?;
+        let require_bip86 = json_req_bool(&obj, "require_bip86")?;
+        if !require_bip86 {
+            return Err("require_bip86 must be true".into());
+        }
+        let seed_len = json_req_u32(&obj, "seed_len_bytes")? as usize;
         if !(16..=64).contains(&seed_len) {
             return Err(format!("invalid seed_len_bytes {}", seed_len));
         }
-        let taproot_key = json_req_str(&claim_str, "taproot_output_key")?;
-        let path_commit = json_req_str(&claim_str, "path_commitment")?;
-        let journal_hex = json_req_str(&claim_str, "journal_hex")?;
-        let journal = parse_hex(&journal_hex)?;
+        let taproot_key = json_req_str(&obj, "taproot_output_key")?.to_string();
+        let path_commit = json_req_str(&obj, "path_commitment")?.to_string();
+        let journal_hex = json_req_str(&obj, "journal_hex")?;
+        let journal = parse_hex(journal_hex)?;
 
         // Cross-check claim.json fields against raw journal bytes!
-        let expected_jlen = match claim_version {
-            1 => 72usize,
-            2 => 112usize,
+        let (expected_jlen, expected_flags) = match claim_version {
+            1 => (72usize, 1u32),
+            2 => (112usize, 3u32),
             v => return Err(format!("unsupported claim_version {}", v)),
         };
+        if claim_flags != expected_flags {
+            return Err(format!(
+                "claim_flags {} != expected {} for v{}",
+                claim_flags, expected_flags, claim_version
+            ));
+        }
         if journal.len() != expected_jlen {
-            return Err(format!("journal len {} != expected {} for v{}", journal.len(), expected_jlen, claim_version));
+            return Err(format!(
+                "journal len {} != expected {} for v{}",
+                journal.len(),
+                expected_jlen,
+                claim_version
+            ));
         }
         if u32::from_le_bytes(journal[0..4].try_into().unwrap()) != claim_version {
             return Err("journal version mismatch".into());
@@ -479,9 +767,9 @@ pub fn run_verify_cmd(args: &[String], g_table: &WindowedGTable8) {
             return Err("journal path_commitment mismatch".into());
         }
         if claim_version == 2 {
-            let sh = json_req_str(&claim_str, "sighash_digest")?;
-            let sht = json_req_u32(&claim_str, "sighash_type")?;
-            let inp = json_req_u32(&claim_str, "input_index")?;
+            let sh = json_req_str(&obj, "sighash_digest")?;
+            let sht = json_req_u32(&obj, "sighash_type")?;
+            let inp = json_req_u32(&obj, "input_index")?;
             if to_hex(&journal[72..104]) != sh.to_lowercase() {
                 return Err("journal sighash_digest mismatch".into());
             }
@@ -493,16 +781,16 @@ pub fn run_verify_cmd(args: &[String], g_table: &WindowedGTable8) {
             }
         }
 
-        let num_vars = json_req_u32(&claim_str, "whir_num_vars")?;
-        let digest_bytes = json_req_u32(&claim_str, "whir_digest_bytes")? as usize;
-        let ood_samples = json_req_u32(&claim_str, "whir_ood_samples")? as usize;
-        let fold_ks = json_req_u32_vec(&claim_str, "whir_fold_ks")?;
-        let inv_rate_log2s = json_req_u32_vec(&claim_str, "whir_inv_rate_log2s")?;
-        let queries: Vec<usize> = json_req_u32_vec(&claim_str, "whir_queries")?
+        let num_vars = json_req_u32(&obj, "whir_num_vars")?;
+        let digest_bytes = json_req_u32(&obj, "whir_digest_bytes")? as usize;
+        let ood_samples = json_req_u32(&obj, "whir_ood_samples")? as usize;
+        let fold_ks = json_req_u32_vec(&obj, "whir_fold_ks")?;
+        let inv_rate_log2s = json_req_u32_vec(&obj, "whir_inv_rate_log2s")?;
+        let queries: Vec<usize> = json_req_u32_vec(&obj, "whir_queries")?
             .into_iter()
             .map(|x| x as usize)
             .collect();
-        let pow_bits = json_req_u32_vec(&claim_str, "whir_pow_bits")?;
+        let pow_bits = json_req_u32_vec(&obj, "whir_pow_bits")?;
 
         let cfg = WhirConfig {
             name: profile.name,
@@ -519,8 +807,7 @@ pub fn run_verify_cmd(args: &[String], g_table: &WindowedGTable8) {
         let t_setup = Instant::now();
         let cs_pub = build_verifier_bip86_circuit_structure(seed_len, claim_version, g_table);
         let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
-        let num_priv = cs_pub.z.len() - 1 - cs_pub.num_pub;
-        let expected_log_w = (num_priv + cs_pub.total_table_rows()).next_power_of_two().trailing_zeros();
+        let expected_log_w = zk_required_log_w(&cs_pub);
 
         // Enforce Lean 4 WHIR soundness bounds for the claimed security profile!
         validate_whir_cfg_soundness(profile, &cfg, expected_log_w)?;

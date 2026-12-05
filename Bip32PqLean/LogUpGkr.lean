@@ -97,4 +97,24 @@ theorem logup_gkr_nonzero_denom_5 (q0 q1 q2 q3 q4 : Int) :
     q0 * q1 * q2 * q3 * q4 ≠ 0 ↔ q0 ≠ 0 ∧ q1 ≠ 0 ∧ q2 ≠ 0 ∧ q3 ≠ 0 ∧ q4 ≠ 0 := by
   simp only [ne_eq, Int.mul_eq_zero, not_or, and_assoc]
 
+/-- Exact cancellation of a cyclic zero-knowledge LogUp blinding pair `(+m / d) + (-m / d) = 0 / d²`! -/
+theorem logup_blind_pair_cancels (m d : Int) :
+    (fracAdd (m, d) (-m, d)).1 = 0 ∧ (fracAdd (m, d) (-m, d)).2 = d * d := by
+  unfold fracAdd
+  dsimp only
+  constructor
+  · have h : (-m) * d = -(m * d) := Int.neg_mul m d
+    rw [h]
+    omega
+  · rfl
+
+/-- Adding a zero-numerator blinding pair `(0, d2)` preserves rational value `p / q` identically:
+    `(p * d2) * q = p * (q * d2)`! -/
+theorem logup_blind_preserves_sum (p q d2 : Int) :
+    let res := fracAdd (p, q) (0, d2)
+    res.1 * q = p * res.2 := by
+  unfold fracAdd
+  simp only [Int.zero_mul, Int.add_zero]
+  ac_rfl
+
 end Bip32PqLean.LogUpGkr

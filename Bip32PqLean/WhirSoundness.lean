@@ -304,4 +304,95 @@ theorem optFrontierCl128Capacity_sound :
   refine scheduleSound_cons (by decide) ?_
   exact scheduleSound_nil _ _
 
+/-!
+## Multi-Round Union Bound + Johnson Slack Margin & Zero-Knowledge `poly_w` Blinding Theorems
+-/
+
+/-- Exact integer multi-round union-bound inequality:
+    if `R` rounds each have error `≤ 2^(-(target + u))` and `R ≤ 2^u`, then the union-bound
+    sum of errors satisfies `R * 2^target ≤ 2^(target + u)` (i.e., `R / 2^(target + u) ≤ 1 / 2^target`). -/
+theorem union_bound_sum_le {R u target : Nat} (hR : R ≤ 2 ^ u) :
+    R * 2 ^ target ≤ 2 ^ (target + u) := by
+  rw [Nat.pow_add, Nat.mul_comm (2 ^ target) (2 ^ u)]
+  exact Nat.mul_le_mul_right (2 ^ target) hR
+
+/-- Exact mirror of `rust/src/whir_opt.rs::round_soundness_margin` for `1 ≤ R ≤ 4` WHIR rounds:
+    `ceil(log2(R)) + (1 if JohnsonBound else 0)`. -/
+def roundSoundnessMargin (numRounds : Nat) (regime : Regime) : Nat :=
+  let unionBits :=
+    if numRounds ≤ 1 then 0
+    else if numRounds ≤ 2 then 1
+    else if numRounds ≤ 4 then 2
+    else 3
+  let slackBits := match regime with
+    | .johnsonBound => 1
+    | _             => 0
+  unionBits + slackBits
+
+/-- For any `1 ≤ R ≤ 4` rounds, `roundSoundnessMargin` strictly covers the multi-round union bound
+    AND reserves an extra factor-of-2 (`+1` bit) slack under the Johnson proximity regime! -/
+theorem roundSoundnessMargin_sound_union (R : Nat) (h1 : 1 ≤ R) (h4 : R ≤ 4) (regime : Regime) :
+    R ≤ 2 ^ (roundSoundnessMargin R regime) ∧
+      (regime = .johnsonBound → 2 * R ≤ 2 ^ (roundSoundnessMargin R regime)) := by
+  have hR : R = 1 ∨ R = 2 ∨ R = 3 ∨ R = 4 := by omega
+  rcases hR with rfl | rfl | rfl | rfl <;> cases regime <;>
+    exact ⟨by decide, fun h => by cases h <;> decide⟩
+
+/-- Exact mirror of `rust/src/spartan_whir.rs::ZkPolyLayout::slot_to_poly_idx` for `256` chunks:
+    chunks `m < 128` store data in the low half `[0 .. dataPerChunk)`, leaving the high half random;
+    chunks `m ≥ 128` flip to store data in the high half `[chunkSz - dataPerChunk .. chunkSz)`,
+    leaving the low half random! -/
+def zkSlotToPolyIdx (chunkSz dataPerChunk slot : Nat) : Nat :=
+  let m := slot / dataPerChunk
+  let off := slot % dataPerChunk
+  if m < 128 then
+    m * chunkSz + off
+  else
+    m * chunkSz + (chunkSz - dataPerChunk) + off
+
+/-- Every logical data slot `slot < 256 * 2044` maps strictly inside `poly_w[0 .. 2^20)`! -/
+theorem zk_slot_to_poly_idx_in_bounds {slot : Nat} (h : slot < 256 * 2044) :
+    zkSlotToPolyIdx 4096 2044 slot < 2 ^ 20 := by
+  unfold zkSlotToPolyIdx
+  dsimp only
+  split <;> omega
+
+/-- Strict injectivity of `zkSlotToPolyIdx 4096 2044`: NO two distinct witness/table/mask data
+    slots can EVER collide inside `poly_w`! -/
+theorem zk_slot_to_poly_idx_injective {s1 s2 : Nat}
+    (h1 : s1 < 256 * 2044) (h2 : s2 < 256 * 2044)
+    (heq : zkSlotToPolyIdx 4096 2044 s1 = zkSlotToPolyIdx 4096 2044 s2) :
+    s1 = s2 := by
+  unfold zkSlotToPolyIdx at heq
+  dsimp only at heq
+  split at heq <;> split at heq <;> omega
+
+/-- Exact disjointness between ALL data slots and the `2,052`-element MSB-flipped OS-CSPRNG blinding
+    region of every chunk `m ∈ 0..256`:
+    - for `m < 128`, no data slot ever lands in `[m * 4096 + 2044, (m + 1) * 4096)`;
+    - for `m ≥ 128`, no data slot ever lands in `[m * 4096, m * 4096 + 2052)`! -/
+theorem zk_slot_disjoint_from_blind_half {slot m idx : Nat}
+    (hs : slot < 256 * 2044) (hm : m < 256)
+    (hblind : if m < 128 then m * 4096 + 2044 ≤ idx ∧ idx < (m + 1) * 4096
+              else m * 4096 ≤ idx ∧ idx < m * 4096 + 2052) :
+    zkSlotToPolyIdx 4096 2044 slot ≠ idx := by
+  unfold zkSlotToPolyIdx
+  dsimp only
+  split at hblind <;> split <;> omega
+
+/-- Exact machine-checked Zero-Knowledge blinding capacity bounds for `log_w = 20` (`chunkSz = 4096`,
+    `dataPerChunk = 2044`):
+    1. Total random `Fp` blinds (`525,312`) > `100×` worst-case revealed WHIR scalars (`5,000`).
+    2. Round-0 per-residue blinding (`mod 64`): `256 * 32 = 8,192 > 200 * 30` (vs `q_0 ≤ 30`).
+    3. Round-1 per-residue blinding (`mod 1024`): `256 * 2 = 512 > 20 * 18` (vs `q_1 ≤ 18`).
+    4. Round-2 per-coset-subpolynomial blinding: `64 > 4 * 15` (`final_vars = 7`) and
+       `32 ≥ 4 * 8` (`final_vars = 6`). -/
+theorem zk_blinding_capacity_margin :
+    100 * 5000 < 2 ^ 20 - 256 * 2044 ∧
+    200 * 30 < 256 * 32 ∧
+    20 * 18 < 256 * 2 ∧
+    4 * 15 < 64 ∧
+    4 * 8 ≤ 32 := by
+  decide
+
 end Bip32PqLean.WhirSoundness

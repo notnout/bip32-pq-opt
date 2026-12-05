@@ -33,6 +33,8 @@ Printed during `./scripts/loop.sh` to guarantee zero `sorryAx` and zero `Lean.of
 #print axioms Bip32PqLean.LogUpGkr.logup_gkr_5ary_gate_exact
 #print axioms Bip32PqLean.LogUpGkr.logup_gkr_nonzero_denom_4
 #print axioms Bip32PqLean.LogUpGkr.logup_gkr_nonzero_denom_5
+#print axioms Bip32PqLean.LogUpGkr.logup_blind_pair_cancels
+#print axioms Bip32PqLean.LogUpGkr.logup_blind_preserves_sum
 #print axioms Bip32PqLean.SparseBase4.sparse4_xor_maj_exact
 #print axioms Bip32PqLean.SparseBase4.sparse4_ch_exact
 #print axioms Bip32PqLean.SparseBase4.mod_koala_lifts_to_eq
@@ -59,6 +61,12 @@ Printed during `./scripts/loop.sh` to guarantee zero `sorryAx` and zero `Lean.of
 #print axioms Bip32PqLean.WhirSoundness.optFrontierPq100Johnson_sound_qrom
 #print axioms Bip32PqLean.WhirSoundness.optFrontierCl128Johnson_sound
 #print axioms Bip32PqLean.WhirSoundness.optFrontierCl128Capacity_sound
+#print axioms Bip32PqLean.WhirSoundness.union_bound_sum_le
+#print axioms Bip32PqLean.WhirSoundness.roundSoundnessMargin_sound_union
+#print axioms Bip32PqLean.WhirSoundness.zk_slot_to_poly_idx_in_bounds
+#print axioms Bip32PqLean.WhirSoundness.zk_slot_to_poly_idx_injective
+#print axioms Bip32PqLean.WhirSoundness.zk_slot_disjoint_from_blind_half
+#print axioms Bip32PqLean.WhirSoundness.zk_blinding_capacity_margin
 #print axioms Bip32PqLean.GeneratedCert.frontierPq100Johnson_sound
 #print axioms Bip32PqLean.GeneratedCert.frontierCl128Johnson_sound
 #print axioms Bip32PqLean.GeneratedCert.frontierCl128Capacity_sound

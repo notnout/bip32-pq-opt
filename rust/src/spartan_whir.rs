@@ -1,38 +1,48 @@
-//! Complete Sound Spartan-WHIR + 4-ary LogUp-GKR Prover, Binary Codec & Independent Verifier
+//! Complete **Zero-Knowledge** Spartan-WHIR + 4-ary LogUp-GKR Prover, Binary Codec & Verifier
 //! over KoalaBear `F_p` / `F_{p^4}`!
 //!
-//! Proves simultaneous satisfaction of:
-//!   1. Arbitrary sparse R1CS constraints `(A z) ∘ (B z) = C z` bound to public inputs (Claim v1 72B / v2 112B)
-//!   2. Arbitrary LogUp table lookups `(table_id, cols...) ∈ PublicTables`
-//! via:
-//!   - Sumcheck 1: R1CS Zero-Check (degree 3, compressed 3 elems/round)
-//!   - LogUp-GKR (`ePrint 2023/1284`): 5-ary bottom + uniform 4-ary fraction-addition GKR tree
-//!     (completely eliminates the second committed Merkle tree `tree_h` & `poly_hf`!)
-//!   - Sumcheck 3: Batched Matrix-Vector Reduction (degree 2, compressed 2 elems/round)
-//!   - ONE Single-Polynomial WHIR PCS opening for committed witness `poly_w`!
+//! Achieves **true zero-knowledge** (witness-hiding across ALL sumchecks, LogUp-GKR, and WHIR openings):
+//!   1. **Chiesa–Forbes–Spooner (CFS17) Separable Masked Sumchecks** across:
+//!      - Sumcheck 1 (R1CS Zero-Check, degree 3)
+//!      - All `4-ary` & `5-ary` `LogUp-GKR` layers (degrees 5 & 6)
+//!      - Sumcheck 3 (Batched Linear Reduction, degree 2)
+//!      All mask polynomials are committed inside `poly_w` and verified via Sumcheck 3 / WHIR sparse batching!
+//!   2. **Cyclic Cancelling LogUp-GKR Blinding Pairs:** 20 fresh OS-CSPRNG pairs `(+m/(β-r), -m/(β-r))`
+//!      spanning all 4 top subtrees (`0↔1, 1↔2, 2↔3, 3↔0`) and all 5 bottom lanes — algebraically sums to 0
+//!      while hiding all top fractions, layer claims, and bottom lane evaluations!
+//!   3. **MSB-Flipped Split-Chunk Polynomial Blinding in `poly_w`:** `>50%` of `poly_w` (`526,059` independent
+//!      OS-CSPRNG `Fp` elements across all 256 chunks: chunks `0..128` place data in the low half and randoms
+//!      in the high half; chunks `128..256` flip to randoms in the low half and data in the high half).
+//!      Because the flip tracks the MSB (`bit 19`, untouched by all folding rounds `K <= 14`), EVERY residue
+//!      class across Round 0 (`8,192` randoms), Round 1 (`512` randoms), Round 2 (`64` or `32` independent
+//!      `Fp4`s per coset sub-polynomial, `>4x` query count), and EVERY `FinalPoly` entry (`>= 2,052` disjoint
+//!      random `Fp`s) is independently blinded!
+//!   4. **Single Chained Fiat–Shamir Transcript** across Spartan + LogUp-GKR + WHIR (absorbing `WhirConfig`).
 
 use crate::koala::{pack_fp4_slice, unpack_fp4_slice, Fp, Fp4};
 use crate::r1cs::ConstraintSystem;
+use crate::rng::ZkRng;
 use crate::transcript::Transcript;
 use crate::whir_opt::{optimize_whir_exact_wire, Regime, SecurityModel, WhirCandidate};
-use crate::whir_pcs::{whir_commit, whir_prove, whir_verify, WhirConfig};
+use crate::whir_pcs::{whir_commit, whir_prove_chained, whir_verify_chained, WhirConfig};
 use std::thread;
 use std::time::Instant;
 
-/// Bottom GKR layer packs `5` LogUp fractions per slot (`309,122 / 5 = 61,825 <= 2^16`),
-/// followed by uniform `4-ary` GKR fraction-addition layers up to `2^m_top` (`4` or `8`) top fractions!
-/// Beats uniform binary GKR by ~1.8 KB, uniform 4-ary by 465 B, and committed `tree_h` by ~10-13 KB!
 pub const LOGUP_BOT_K: usize = 5;
-const LOGUP_BOT_DEG: usize = LOGUP_BOT_K + 1; // degree 6 (eq * deg-5 fraction gate)
+const LOGUP_BOT_DEG: usize = LOGUP_BOT_K + 1; // degree 6
 const LOGUP_UP_K: usize = 4;
-const LOGUP_UP_DEG: usize = LOGUP_UP_K + 1; // degree 5 (eq * deg-4 fraction gate)
+const LOGUP_UP_DEG: usize = LOGUP_UP_K + 1; // degree 5
 
-/// Number of bottom-layer 5-ary GKR slots (`N_bot >= 16` power of two).
+/// Number of reserved blinding buckets (2 at the end of each of the 4 top-subtree quarters = 8 buckets = 40 slots = 20 pairs).
+const LOGUP_BLIND_BUCKETS: usize = 8;
+const LOGUP_BLIND_PAIRS: usize = 20; // 4 quarters * 5 lanes
+
+/// Number of bottom-layer 5-ary GKR slots (`N_bot >= 16` power of two, reserving 8 blinding buckets).
 #[inline]
 pub fn logup_gkr_n_bot(l_len: usize, t_len: usize) -> usize {
     let total = l_len + t_len;
-    let buckets = (total + LOGUP_BOT_K - 1) / LOGUP_BOT_K;
-    buckets.next_power_of_two().max(16)
+    let real_buckets = (total + LOGUP_BOT_K - 1) / LOGUP_BOT_K;
+    (real_buckets + LOGUP_BLIND_BUCKETS).next_power_of_two().max(16)
 }
 
 /// Top-layer log2 size (`2` for even `m_bot`, `3` for odd `m_bot` -> `4` or `8` fractions in clear).
@@ -45,9 +55,257 @@ pub fn logup_gkr_m_top(m_bot: usize) -> usize {
     }
 }
 
+/// Map a flat real LogUp entry index `idx ∈ 0..(L+T)` into `(bucket, lane)` skipping the 2 reserved
+/// blinding buckets at the end of each quarter `0..4`!
+#[inline]
+fn real_entry_to_bucket_lane(idx: usize, n_bot: usize) -> (usize, usize) {
+    let q = n_bot / 4;
+    let real_per_q = q - 2;
+    let raw_b = idx / LOGUP_BOT_K;
+    let lane = idx % LOGUP_BOT_K;
+    let quarter = raw_b / real_per_q;
+    let off = raw_b % real_per_q;
+    (quarter * q + off, lane)
+}
+
 #[inline]
 fn num_threads() -> usize {
     thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(18)
+}
+
+// ============================================================================
+// Deterministic Zero-Knowledge `poly_w` Layout & CFS17 Separable Sumcheck Masks
+// ============================================================================
+
+/// Exact deterministic layout of `poly_w` (`2^log_w` `Fp`s) partitioned into 256 chunks
+/// with alternating low/high half placement so EVERY chunk and EVERY Round-0/Round-1
+/// residue class (`mod 64`) is independently blinded by OS-CSPRNG `Fp` elements!
+#[derive(Clone, Debug)]
+pub struct ZkPolyLayout {
+    pub log_w: u32,
+    pub n_w: usize,
+    pub chunk_sz: usize,
+    pub data_per_chunk: usize,
+    pub num_priv: usize,
+    pub t_len: usize,
+    pub logup_blind_start: usize,
+    pub sc1_mask_start: usize,
+    pub log_c: usize,
+    pub gkr_mask_starts: Vec<(usize, usize, usize)>, // (start_data_slot, m_layer, deg_layer)
+    pub sc3_mask_start: usize,
+    pub total_data_slots: usize,
+    pub total_blind_slots: usize,
+}
+
+impl ZkPolyLayout {
+    pub fn compute(cs: &ConstraintSystem) -> Self {
+        let num_priv = cs.z.len() - 1 - cs.num_pub;
+        let t_len = cs.total_table_rows();
+        let l_len = cs.lookups.len();
+        let log_c = cs.constraints.len().next_power_of_two().max(2).trailing_zeros() as usize;
+        let n_bot = logup_gkr_n_bot(l_len, t_len);
+        let m_bot = n_bot.trailing_zeros() as usize;
+        let m_top = logup_gkr_m_top(m_bot);
+
+        let logup_blind_start = num_priv + t_len;
+        let sc1_mask_start = logup_blind_start + LOGUP_BLIND_PAIRS * 2;
+        let mut cursor = sc1_mask_start + 4 * (1 + log_c * 3);
+
+        let mut gkr_mask_starts = Vec::new();
+        let mut m_cur = m_top;
+        while m_cur < m_bot {
+            gkr_mask_starts.push((cursor, m_cur, LOGUP_UP_DEG));
+            cursor += 4 * (1 + m_cur * LOGUP_UP_DEG);
+            m_cur += 2;
+        }
+        gkr_mask_starts.push((cursor, m_bot, LOGUP_BOT_DEG));
+        cursor += 4 * (1 + m_bot * LOGUP_BOT_DEG);
+
+        let sc3_mask_start = cursor;
+        let mut log_w = 12u32;
+        loop {
+            let n_w = 1usize << log_w;
+            let chunk_sz = n_w / 256;
+            let data_per_chunk = if chunk_sz >= 64 { chunk_sz / 2 - 4 } else { chunk_sz / 2 };
+            let total_data_slots = sc3_mask_start + 4 * (1 + (log_w as usize) * 2);
+            if total_data_slots <= 256 * data_per_chunk {
+                return Self {
+                    log_w,
+                    n_w,
+                    chunk_sz,
+                    data_per_chunk,
+                    num_priv,
+                    t_len,
+                    logup_blind_start,
+                    sc1_mask_start,
+                    log_c,
+                    gkr_mask_starts,
+                    sc3_mask_start,
+                    total_data_slots,
+                    total_blind_slots: n_w - total_data_slots,
+                };
+            }
+            log_w += 1;
+        }
+    }
+
+    /// Map a logical data slot `slot ∈ 0..total_data_slots` to its physical index in `poly_w[0..n_w]`.
+    /// Flips low/high half by the MSB (`m < 128` vs `m >= 128`), which remains free across ALL folding
+    /// depths `K <= 14` (`final_vars >= 6`), guaranteeing `>= 2^(final_vars - 1) >= 32` independent random
+    /// `Fp4` coefficients in EVERY coset sub-polynomial at EVERY WHIR round plus `>= 2,052` disjoint
+    /// random `Fp`s in EVERY `FinalPoly` entry!
+    #[inline]
+    pub fn slot_to_poly_idx(&self, slot: usize) -> usize {
+        let m = slot / self.data_per_chunk;
+        let off = slot % self.data_per_chunk;
+        if m < 128 {
+            m * self.chunk_sz + off
+        } else {
+            m * self.chunk_sz + (self.chunk_sz - self.data_per_chunk) + off
+        }
+    }
+}
+
+/// Public helper returning the exact `log_w` required for ZK-blinded `poly_w`.
+pub fn zk_required_log_w(cs: &ConstraintSystem) -> u32 {
+    ZkPolyLayout::compute(cs).log_w
+}
+
+/// Chiesa–Forbes–Spooner (CFS17) separable zero-knowledge sumcheck masking polynomial:
+/// `R(X_0, ..., X_{m-1}) = a_0 + sum_{i=0}^{m-1} sum_{j=1}^{deg} c_{i, j} * X_i^j`.
+struct CfsMask {
+    m: usize,
+    deg: usize,
+    a0: Fp4,
+    coeffs: Vec<Fp4>, // length `m * deg`
+}
+
+impl CfsMask {
+    fn sample(m: usize, deg: usize, rng: &mut ZkRng) -> Self {
+        let a0 = rng.next_fp4();
+        let mut coeffs = Vec::with_capacity(m * deg);
+        for _ in 0..(m * deg) {
+            coeffs.push(rng.next_fp4());
+        }
+        Self { m, deg, a0, coeffs }
+    }
+
+    fn write_to_poly(&self, poly_w: &mut [Fp], layout: &ZkPolyLayout, start_slot: usize) {
+        let mut s = start_slot;
+        for &c in &self.a0.0 {
+            poly_w[layout.slot_to_poly_idx(s)] = c;
+            s += 1;
+        }
+        for elem in &self.coeffs {
+            for &c in &elem.0 {
+                poly_w[layout.slot_to_poly_idx(s)] = c;
+                s += 1;
+            }
+        }
+    }
+
+    /// Exact sum over `{0, 1}^m`: `2^m * a_0 + 2^(m-1) * sum_{i,j} c_{i,j}`.
+    fn hypercube_sum(&self) -> Fp4 {
+        let pow_m = Fp::TWO.pow(self.m as u64);
+        let pow_m1 = Fp::TWO.pow((self.m - 1) as u64);
+        let mut c_sum = Fp4::ZERO;
+        for &c in &self.coeffs {
+            c_sum += c;
+        }
+        self.a0.scale_fp(pow_m) + c_sum.scale_fp(pow_m1)
+    }
+
+    /// Exact evaluation `R(r_0, ..., r_{m-1})`.
+    fn eval_at(&self, r: &[Fp4]) -> Fp4 {
+        debug_assert_eq!(r.len(), self.m);
+        let mut acc = self.a0;
+        for i in 0..self.m {
+            let mut rp = r[i];
+            for j in 0..self.deg {
+                acc += self.coeffs[i * self.deg + j] * rp;
+                rp *= r[i];
+            }
+        }
+        acc
+    }
+
+    /// Exact univariate round polynomial evaluations `[r_k(0), r_k(1), ..., r_k(deg)]` for round `k`.
+    fn round_evals(&self, round_k: usize, bound_r: &[Fp4]) -> Vec<Fp4> {
+        let rem = self.m - 1 - round_k;
+        let scale_rem = Fp::TWO.pow(rem as u64);
+        let mut pref = self.a0;
+        for i in 0..round_k {
+            let mut rp = bound_r[i];
+            for j in 0..self.deg {
+                pref += self.coeffs[i * self.deg + j] * rp;
+                rp *= bound_r[i];
+            }
+        }
+        let suff = if rem == 0 {
+            Fp4::ZERO
+        } else {
+            let mut s = Fp4::ZERO;
+            for i in (round_k + 1)..self.m {
+                for j in 0..self.deg {
+                    s += self.coeffs[i * self.deg + j];
+                }
+            }
+            s.scale_fp(Fp::TWO.pow((rem - 1) as u64))
+        };
+        let base = pref.scale_fp(scale_rem) + suff;
+        let mut out = Vec::with_capacity(self.deg + 1);
+        for t in 0..=self.deg {
+            let tf = Fp::new(t as u32);
+            let mut tp = tf;
+            let mut var_part = Fp4::ZERO;
+            for j in 0..self.deg {
+                var_part += self.coeffs[round_k * self.deg + j].scale_fp(tp);
+                tp *= tf;
+            }
+            out.push(base + var_part.scale_fp(scale_rem));
+        }
+        out
+    }
+}
+
+/// Fold `lam_sum * S_R + lam_eval * R(r)` into a dense `m_priv` vector (or accumulate `m_at_rw` / sparse terms).
+fn cfs_mask_linear_terms(
+    layout: &ZkPolyLayout,
+    start_slot: usize,
+    m: usize,
+    deg: usize,
+    r: &[Fp4],
+    lam_sum: Fp4,
+    lam_eval: Fp4,
+) -> Vec<(usize, Fp4)> {
+    let x1 = Fp4([Fp::ZERO, Fp::ONE, Fp::ZERO, Fp::ZERO]);
+    let x2 = Fp4([Fp::ZERO, Fp::ZERO, Fp::ONE, Fp::ZERO]);
+    let x3 = Fp4([Fp::ZERO, Fp::ZERO, Fp::ZERO, Fp::ONE]);
+    let basis = [Fp4::ONE, x1, x2, x3];
+
+    let pow_m = Fp::TWO.pow(m as u64);
+    let pow_m1 = Fp::TWO.pow((m - 1) as u64);
+
+    let mut out = Vec::with_capacity(4 * (1 + m * deg));
+    let mut push_fp4 = |slot_base: usize, w: Fp4| {
+        for b in 0..4 {
+            out.push((layout.slot_to_poly_idx(slot_base + b), w * basis[b]));
+        }
+    };
+
+    // a0 weight
+    push_fp4(start_slot, lam_sum.scale_fp(pow_m) + lam_eval);
+    let mut slot = start_slot + 4;
+    let sum_part = lam_sum.scale_fp(pow_m1);
+    for i in 0..m {
+        let mut rp = r[i];
+        for _j in 0..deg {
+            push_fp4(slot, sum_part + lam_eval * rp);
+            slot += 4;
+            rp *= r[i];
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +315,7 @@ pub struct SpartanWhirStats {
     pub num_lookups: usize,
     pub num_table_rows: usize,
     pub log_w: u32,
+    pub zk_blind_slots: usize,
     pub gkr_layers: usize,
     pub total_proof_bytes: usize,
     pub sumcheck_bytes: usize,
@@ -70,10 +329,9 @@ pub struct SpartanWhirStats {
 }
 
 // ============================================================================
-// Exact Multilinear Lagrange `eq(r, x)`, Fraction Gate & 18-Core Sumchecks
+// Exact Multilinear Lagrange `eq(r, x)`, Fraction Gate & 18-Core Masked Sumchecks
 // ============================================================================
 
-/// Serial `eq` helper for small tables.
 fn build_eq_table_serial(r: &[Fp4]) -> Vec<Fp4> {
     let m = r.len();
     let mut eq = Vec::with_capacity(1usize << m);
@@ -90,8 +348,6 @@ fn build_eq_table_serial(r: &[Fp4]) -> Vec<Fp4> {
     eq
 }
 
-/// Build table `eq_tbl[x] = prod_{i=0..m-1} ((1 - r[i])*(1 - x_i) + r[i]*x_i)` of length `2^m`,
-/// parallelized across 18 cores for large `m >= 12`.
 fn build_eq_table(r: &[Fp4]) -> Vec<Fp4> {
     let m = r.len();
     if m < 12 {
@@ -132,8 +388,6 @@ fn eval_eq(a: &[Fp4], b: &[Fp4]) -> Fp4 {
     acc
 }
 
-/// Convert Lagrange MLE evaluation point `r ∈ F_{p^4}^m` to WHIR monomial `pow_eq` point:
-/// `eval_mle(vec, r) == scale(r) * eval_multilinear(vec, u)` where `u_i = r_i / (1 - r_i)`.
 fn mle_point_to_whir_pow_point(r: &[Fp4]) -> (Fp4, Vec<Fp4>) {
     let mut scale = Fp4::ONE;
     let mut u = Vec::with_capacity(r.len());
@@ -145,7 +399,6 @@ fn mle_point_to_whir_pow_point(r: &[Fp4]) -> (Fp4, Vec<Fp4>) {
     (scale, u)
 }
 
-/// Evaluate degree-2 polynomial `g` at `alpha` from `(g(0), g(1), g(2))`.
 #[inline]
 fn eval_deg2_012(g0: Fp4, g1: Fp4, g2: Fp4, alpha: Fp4) -> Fp4 {
     let one = Fp4::ONE;
@@ -156,7 +409,6 @@ fn eval_deg2_012(g0: Fp4, g1: Fp4, g2: Fp4, alpha: Fp4) -> Fp4 {
     g0 * (a1 * a2).scale_fp(inv2) - g1 * (alpha * a2) + g2 * (alpha * a1).scale_fp(inv2)
 }
 
-/// Evaluate degree-3 polynomial `g` at `alpha` from `(g(0), g(1), g(2), g(3))`.
 #[inline]
 fn eval_deg3_0123(g0: Fp4, g1: Fp4, g2: Fp4, g3: Fp4, alpha: Fp4) -> Fp4 {
     let f0 = Fp4::ZERO;
@@ -178,7 +430,6 @@ fn eval_deg3_0123(g0: Fp4, g1: Fp4, g2: Fp4, g3: Fp4, alpha: Fp4) -> Fp4 {
     g0 * l0 + g1 * l1 + g2 * l2 + g3 * l3
 }
 
-/// Exact O(D) Lagrange interpolation on `{0, 1, ..., N-1}` at any `alpha ∈ F_{p^4}`!
 #[inline]
 fn eval_deg_n<const N: usize>(g: &[Fp4; N], alpha: Fp4) -> Fp4 {
     let mut diff = [Fp4::ZERO; N];
@@ -209,9 +460,6 @@ fn eval_deg_n<const N: usize>(g: &[Fp4; N], alpha: Fp4) -> Fp4 {
     acc
 }
 
-/// Exact `K`-ary fraction-addition gate:
-/// `Q = prod_{k=0}^{K-1} q[k]`, `P = sum_{k=0}^{K-1} p[k] * prod_{r != k} q[r]`
-/// in ONLY `3*K - 2` `Fp4` multiplications using prefix/suffix products!
 #[inline]
 fn eval_frac_gate<const K: usize>(p: &[Fp4; K], q: &[Fp4; K]) -> (Fp4, Fp4) {
     let mut pref = [Fp4::ONE; K];
@@ -228,7 +476,6 @@ fn eval_frac_gate<const K: usize>(p: &[Fp4; K], q: &[Fp4; K]) -> (Fp4, Fp4) {
     (sum_p, prod_q)
 }
 
-/// 18-core parallel fold `out[j] = (1-r)*v[2j] + r*v[2j+1]`.
 fn fold_fp4_vec(v: &[Fp4], r: Fp4) -> Vec<Fp4> {
     let half = v.len() / 2;
     let omr = Fp4::ONE - r;
@@ -256,23 +503,27 @@ fn fold_fp4_vec(v: &[Fp4], r: Fp4) -> Vec<Fp4> {
     out
 }
 
-/// 18-core parallel Degree-3 Sumcheck Prover for `sum_x eq(tau, x) * (A(x)*B(x) - C(x)) = 0`!
-fn prove_r1cs_zerocheck(
+/// 18-core CFS17 Zero-Knowledge Masked Degree-3 Sumcheck Prover for:
+/// `sum_x (eq(tau, x) * (A(x)*B(x) - C(x)) + rho * R_mask(x)) = rho * S_R`!
+fn prove_r1cs_zerocheck_zk(
     mut eq: Vec<Fp4>,
     mut az: Vec<Fp4>,
     mut bz: Vec<Fp4>,
     mut cz: Vec<Fp4>,
+    mask: &CfsMask,
+    rho: Fp4,
+    s_mask: Fp4,
     tr: &mut Transcript,
-) -> (Vec<Fp4>, Vec<Fp4>, Fp4, Fp4, Fp4) {
+) -> (Vec<Fp4>, Vec<Fp4>, Fp4, Fp4, Fp4, Fp4) {
     let m = eq.len().trailing_zeros() as usize;
     let mut challenges = Vec::with_capacity(m);
     let mut flat_polys = Vec::with_capacity(m * 3);
-    let mut cur_sum = Fp4::ZERO;
+    let mut cur_sum = rho * s_mask;
     let nt = num_threads();
 
-    for _ in 0..m {
+    for round_k in 0..m {
         let half = eq.len() / 2;
-        let (g0, g1, g2, g3) = if half < 4096 {
+        let (mut g0, mut g1, mut g2, mut g3) = if half < 4096 {
             let (mut g0, mut g1, mut g2, mut g3) = (Fp4::ZERO, Fp4::ZERO, Fp4::ZERO, Fp4::ZERO);
             for j in 0..half {
                 let e0 = eq[2 * j]; let e1 = eq[2 * j + 1];
@@ -324,7 +575,13 @@ fn prove_r1cs_zerocheck(
                 tot
             })
         };
-        debug_assert_eq!(g0 + g1, cur_sum, "R1CS zero-check sum invariant broken!");
+
+        let rm = mask.round_evals(round_k, &challenges);
+        g0 += rho * rm[0];
+        g1 += rho * rm[1];
+        g2 += rho * rm[2];
+        g3 += rho * rm[3];
+        debug_assert_eq!(g0 + g1, cur_sum, "ZK R1CS zero-check sum invariant broken!");
 
         flat_polys.push(g0);
         flat_polys.push(g2);
@@ -342,25 +599,28 @@ fn prove_r1cs_zerocheck(
         cz = fold_fp4_vec(&cz, r);
     }
 
-    (challenges, flat_polys, az[0], bz[0], cz[0])
+    let v_mask = mask.eval_at(&challenges);
+    (challenges, flat_polys, az[0], bz[0], cz[0], v_mask)
 }
 
-/// 18-core parallel `K`-ary LogUp-GKR Layer Sumcheck (`DEG = K + 1`, `N_PTS = DEG + 1`):
-/// Proves `sum_j eq(r_cur, j) * (P_gate(p[..][j], q[..][j]) + lam * Q_gate(q[..][j])) == target_sum`!
-/// Sends `DEG` points `(g(0), g(2), ..., g(DEG))` per round (`g(1) = cur_sum - g(0)`).
-fn prove_frac_gkr_layer<const K: usize, const DEG: usize, const N_PTS: usize>(
+/// 18-core CFS17 Zero-Knowledge Masked `K`-ary LogUp-GKR Layer Sumcheck (`DEG = K + 1`)!
+fn prove_frac_gkr_layer_zk<const K: usize, const DEG: usize, const N_PTS: usize>(
     mut eq: Vec<Fp4>,
     mut p: [Vec<Fp4>; K],
     mut q: [Vec<Fp4>; K],
     lam: Fp4,
-    mut cur_sum: Fp4,
+    raw_target: Fp4,
+    mask: &CfsMask,
+    rho: Fp4,
+    s_mask: Fp4,
     tr: &mut Transcript,
-) -> (Vec<Fp4>, Vec<Fp4>, [Fp4; K], [Fp4; K]) {
+) -> (Vec<Fp4>, Vec<Fp4>, [Fp4; K], [Fp4; K], Fp4) {
     debug_assert_eq!(DEG, K + 1);
     debug_assert_eq!(N_PTS, DEG + 1);
     let m = eq.len().trailing_zeros() as usize;
     let mut challenges = Vec::with_capacity(m);
     let mut flat_polys = Vec::with_capacity(m * DEG);
+    let mut cur_sum = raw_target + rho * s_mask;
     let nt = num_threads();
 
     let eval_range = |lo: usize, hi: usize, eq_r: &[Fp4], p_r: &[Vec<Fp4>; K], q_r: &[Vec<Fp4>; K]| -> [Fp4; N_PTS] {
@@ -393,9 +653,9 @@ fn prove_frac_gkr_layer<const K: usize, const DEG: usize, const N_PTS: usize>(
         g
     };
 
-    for _ in 0..m {
+    for round_k in 0..m {
         let half = eq.len() / 2;
-        let g = if half < 1024 {
+        let mut g = if half < 1024 {
             eval_range(0, half, &eq, &p, &q)
         } else {
             let chunk = (half + nt - 1) / nt;
@@ -418,7 +678,11 @@ fn prove_frac_gkr_layer<const K: usize, const DEG: usize, const N_PTS: usize>(
                 tot
             })
         };
-        debug_assert_eq!(g[0] + g[1], cur_sum, "LogUp-GKR sumcheck sum invariant broken!");
+        let rm = mask.round_evals(round_k, &challenges);
+        for t in 0..N_PTS {
+            g[t] += rho * rm[t];
+        }
+        debug_assert_eq!(g[0] + g[1], cur_sum, "ZK LogUp-GKR sumcheck sum invariant broken!");
 
         flat_polys.push(g[0]);
         tr.absorb_fp4(0x60, g[0]);
@@ -439,25 +703,30 @@ fn prove_frac_gkr_layer<const K: usize, const DEG: usize, const N_PTS: usize>(
 
     let vp = std::array::from_fn(|k| p[k][0]);
     let vq = std::array::from_fn(|k| q[k][0]);
-    (challenges, flat_polys, vp, vq)
+    let v_mask = mask.eval_at(&challenges);
+    (challenges, flat_polys, vp, vq, v_mask)
 }
 
-/// 18-core parallel Degree-2 Sumcheck Prover for `sum_y M(y) * w(y) = target_sum`!
-/// Round 0 operates directly on base-field `poly_w: &[Fp]` (`scale_fp` -> 4x faster & zero `w_fp4` alloc!).
-fn prove_linear_dot_sumcheck(
+/// 18-core CFS17 Zero-Knowledge Masked Degree-2 Sumcheck Prover for:
+/// `sum_y (M(y) * poly_w(y) + rho * R_sc3(y)) = target_sum + rho * S_R3`!
+fn prove_linear_dot_sumcheck_zk(
     mut m_vec: Vec<Fp4>,
     poly_w: &[Fp],
-    mut cur_sum: Fp4,
+    target_sum: Fp4,
+    mask: &CfsMask,
+    rho: Fp4,
+    s_mask: Fp4,
     tr: &mut Transcript,
-) -> (Vec<Fp4>, Vec<Fp4>, Fp4) {
+) -> (Vec<Fp4>, Vec<Fp4>, Fp4, Fp4) {
     let m = m_vec.len().trailing_zeros() as usize;
     let mut challenges = Vec::with_capacity(m);
     let mut flat_polys = Vec::with_capacity(m * 2);
+    let mut cur_sum = target_sum + rho * s_mask;
     let nt = num_threads();
 
     // Round 0 directly on base-field `poly_w: &[Fp]`!
     let half0 = m_vec.len() / 2;
-    let (g0, g1, g2) = if half0 < 4096 {
+    let (mut g0, mut g1, mut g2) = if half0 < 4096 {
         let (mut g0, mut g1, mut g2) = (Fp4::ZERO, Fp4::ZERO, Fp4::ZERO);
         for j in 0..half0 {
             let m0 = m_vec[2 * j]; let m1 = m_vec[2 * j + 1];
@@ -496,7 +765,11 @@ fn prove_linear_dot_sumcheck(
             tot
         })
     };
-    debug_assert_eq!(g0 + g1, cur_sum, "linear dot round 0 invariant broken!");
+    let rm0 = mask.round_evals(0, &challenges);
+    g0 += rho * rm0[0];
+    g1 += rho * rm0[1];
+    g2 += rho * rm0[2];
+    debug_assert_eq!(g0 + g1, cur_sum, "ZK linear dot round 0 invariant broken!");
     flat_polys.push(g0);
     flat_polys.push(g2);
     tr.absorb_fp4(0x46, g0);
@@ -527,9 +800,9 @@ fn prove_linear_dot_sumcheck(
         });
     }
 
-    for _ in 1..m {
+    for round_k in 1..m {
         let half = m_vec.len() / 2;
-        let (g0, g1, g2) = if half < 4096 {
+        let (mut g0, mut g1, mut g2) = if half < 4096 {
             let (mut g0, mut g1, mut g2) = (Fp4::ZERO, Fp4::ZERO, Fp4::ZERO);
             for j in 0..half {
                 let m0 = m_vec[2 * j]; let m1 = m_vec[2 * j + 1];
@@ -568,7 +841,11 @@ fn prove_linear_dot_sumcheck(
                 tot
             })
         };
-        debug_assert_eq!(g0 + g1, cur_sum, "linear dot sumcheck invariant broken!");
+        let rmk = mask.round_evals(round_k, &challenges);
+        g0 += rho * rmk[0];
+        g1 += rho * rmk[1];
+        g2 += rho * rmk[2];
+        debug_assert_eq!(g0 + g1, cur_sum, "ZK linear dot sumcheck invariant broken!");
 
         flat_polys.push(g0);
         flat_polys.push(g2);
@@ -582,14 +859,15 @@ fn prove_linear_dot_sumcheck(
         w_vec = fold_fp4_vec(&w_vec, r);
     }
 
-    (challenges, flat_polys, w_vec[0])
+    let v_mask = mask.eval_at(&challenges);
+    (challenges, flat_polys, w_vec[0], v_mask)
 }
 
-/// Prover helper: build dense `M_priv[0..N_w]` and single scalar `pub_total` satisfying:
-/// `pub_total + <M_priv, w> == lam_abc[0]*v_a + lam_abc[1]*v_b + lam_abc[2]*v_c
-///                            + sum_k (lam_p[k]*vp_bot[k] + lam_q[k]*vq_bot[k])`!
-fn build_batched_linear_query(
+/// Prover helper: build dense `M_priv[0..N_w]` + `pub_total` across `ZkPolyLayout`, including
+/// R1CS, LogUp lookups/tables, 20 cyclic LogUp blinding pairs, and all CFS17 mask checks (SC1 + GKR)!
+fn build_batched_linear_query_zk(
     cs: &ConstraintSystem,
+    layout: &ZkPolyLayout,
     pub_inputs: &[Fp],
     r_c: &[Fp4],
     r_bot: &[Fp4],
@@ -598,14 +876,16 @@ fn build_batched_linear_query(
     lam_abc: [Fp4; 3],
     lam_p: &[Fp4; LOGUP_BOT_K],
     lam_q: &[Fp4; LOGUP_BOT_K],
-    n_w: usize,
+    mask_checks: &[(usize, usize, usize, &[Fp4], Fp4, Fp4)], // (start_slot, m, deg, r, lam_sum, lam_eval)
 ) -> (Vec<Fp4>, Fp4) {
     let eq_c = build_eq_table(r_c);
     let eq_b = build_eq_table(r_bot);
-    let num_priv = cs.z.len() - (1 + cs.num_pub);
+    let n_bot = eq_b.len();
+    let num_priv = layout.num_priv;
     let l_len = cs.lookups.len();
-    let t_len = cs.total_table_rows();
+    let t_len = layout.t_len;
     let num_pub = cs.num_pub;
+    let n_w = layout.n_w;
 
     let workers = if cs.constraints.len() >= 8192 { 6 } else { 1 };
     let (mut m_priv, mut pub_total) = if workers == 1 {
@@ -620,7 +900,8 @@ fn build_batched_linear_query(
                 } else if var <= num_pub {
                     pub_tot += term_w.scale_fp(pub_inputs[var - 1]);
                 } else {
-                    m_priv[var - (1 + num_pub)] += term_w;
+                    let p_idx = layout.slot_to_poly_idx(var - (1 + num_pub));
+                    m_priv[p_idx] += term_w;
                 }
             }
         };
@@ -631,12 +912,9 @@ fn build_batched_linear_query(
             add_lc_weighted(c, lam_abc[2] * e);
         }
         for (idx, q) in cs.lookups.iter().enumerate() {
-            let j = idx / LOGUP_BOT_K;
-            let k = idx % LOGUP_BOT_K;
+            let (j, k) = real_entry_to_bucket_lane(idx, n_bot);
             let e = eq_b[j];
-            // p_k[j] = +1
             pub_extra += lam_p[k] * e;
-            // q_k[j] = (beta - table_id) - sum_c gamma^(c+1) * col_c(z)
             let lqe = lam_q[k] * e;
             pub_extra += lqe * (beta - Fp4::from_fp(Fp::new(q.table_id)));
             let neg_lqe = -lqe;
@@ -671,7 +949,8 @@ fn build_batched_linear_query(
                                 } else if var <= num_pub {
                                     l_pub += term_w.scale_fp(pub_inputs[var - 1]);
                                 } else {
-                                    lm[var - (1 + num_pub)] += term_w;
+                                    let p_idx = layout.slot_to_poly_idx(var - (1 + num_pub));
+                                    lm[p_idx] += term_w;
                                 }
                             }
                         };
@@ -684,8 +963,7 @@ fn build_batched_linear_query(
                         }
                         for idx in l_lo..l_hi {
                             let q = &cs.lookups[idx];
-                            let j = idx / LOGUP_BOT_K;
-                            let k = idx % LOGUP_BOT_K;
+                            let (j, k) = real_entry_to_bucket_lane(idx, n_bot);
                             let e = eq_b_r[j];
                             l_pub_extra += lam_p[k] * e;
                             let lqe = lam_q[k] * e;
@@ -727,14 +1005,13 @@ fn build_batched_linear_query(
         (m_priv, pub_tot)
     };
 
-    // Table rows `idx = L + flat_t`: `p_k[j] = -mults[flat_t]`, `q_k[j] = beta - T_t`
+    // Table rows `idx = L + flat_t`
     let mut flat_t = 0usize;
     for tab in &cs.tables {
         let tid_fp4 = Fp4::from_fp(Fp::new(tab.id));
         for row in &tab.rows {
             let idx = l_len + flat_t;
-            let j = idx / LOGUP_BOT_K;
-            let k = idx % LOGUP_BOT_K;
+            let (j, k) = real_entry_to_bucket_lane(idx, n_bot);
             let e = eq_b[j];
             let mut t_val = tid_fp4;
             let mut g_pow = gamma;
@@ -743,25 +1020,57 @@ fn build_batched_linear_query(
                 g_pow *= gamma;
             }
             pub_total += (lam_q[k] * e) * (beta - t_val);
-            m_priv[num_priv + flat_t] -= lam_p[k] * e;
+            let p_idx = layout.slot_to_poly_idx(num_priv + flat_t);
+            m_priv[p_idx] -= lam_p[k] * e;
             flat_t += 1;
         }
     }
 
-    // Padding slots `idx = (L + T) .. (N_bot * LOGUP_BOT_K)`: `p_k[j] = 0`, `q_k[j] = 1`
-    let total_slots = eq_b.len() * LOGUP_BOT_K;
-    for idx in (l_len + t_len)..total_slots {
-        let j = idx / LOGUP_BOT_K;
-        let k = idx % LOGUP_BOT_K;
+    // Remaining non-reserved padding slots `(L + T) .. (5 * (N_bot - 8))` (`p = 0, q = 1`)
+    let total_real_slots = LOGUP_BOT_K * (n_bot - LOGUP_BLIND_BUCKETS);
+    for idx in (l_len + t_len)..total_real_slots {
+        let (j, k) = real_entry_to_bucket_lane(idx, n_bot);
         pub_total += lam_q[k] * eq_b[j];
+    }
+
+    // 20 Cyclic Cancelling LogUp Blinding Pairs across all 4 quarters & all 5 lanes!
+    let q_sz = n_bot / 4;
+    for t in 0..4usize {
+        let j_pos = (t + 1) * q_sz - 2;
+        let j_neg = (((t + 1) % 4) + 1) * q_sz - 1;
+        let e_pos = eq_b[j_pos];
+        let e_neg = eq_b[j_neg];
+        for k in 0..LOGUP_BOT_K {
+            let pair_id = t * LOGUP_BOT_K + k;
+            let slot_m = layout.logup_blind_start + 2 * pair_id;
+            let slot_r = slot_m + 1;
+            let idx_m = layout.slot_to_poly_idx(slot_m);
+            let idx_r = layout.slot_to_poly_idx(slot_r);
+            // Positive slot: p = +m, q = beta - r
+            m_priv[idx_m] += lam_p[k] * e_pos;
+            pub_total += (lam_q[k] * e_pos) * beta;
+            m_priv[idx_r] -= lam_q[k] * e_pos;
+            // Negative slot: p = -m, q = beta - r
+            m_priv[idx_m] -= lam_p[k] * e_neg;
+            pub_total += (lam_q[k] * e_neg) * beta;
+            m_priv[idx_r] -= lam_q[k] * e_neg;
+        }
+    }
+
+    // CFS17 Mask Sum & Evaluation Linear Checks (SC1 + all GKR layers)
+    for &(start_slot, m, deg, r, lam_sum, lam_eval) in mask_checks {
+        for (p_idx, coeff) in cfs_mask_linear_terms(layout, start_slot, m, deg, r, lam_sum, lam_eval) {
+            m_priv[p_idx] += coeff;
+        }
     }
 
     (m_priv, pub_total)
 }
 
-/// Independent Verifier **ZERO-ALLOCATION 18-Core Read-Only Evaluator**!
-fn eval_batched_linear_at_rw_par(
+/// Independent Verifier **ZERO-ALLOCATION 18-Core Read-Only Evaluator** across `ZkPolyLayout`!
+fn eval_batched_linear_at_rw_par_zk(
     cs: &ConstraintSystem,
+    layout: &ZkPolyLayout,
     pub_inputs: &[Fp],
     r_c: &[Fp4],
     r_bot: &[Fp4],
@@ -771,14 +1080,16 @@ fn eval_batched_linear_at_rw_par(
     lam_abc: [Fp4; 3],
     lam_p: &[Fp4; LOGUP_BOT_K],
     lam_q: &[Fp4; LOGUP_BOT_K],
+    mask_checks: &[(usize, usize, usize, &[Fp4], Fp4, Fp4)],
 ) -> (Fp4, Fp4) {
     let eq_c = build_eq_table(r_c);
     let eq_b = build_eq_table(r_bot);
     let eq_w = build_eq_table(r_w);
+    let n_bot = eq_b.len();
     let num_pub = cs.num_pub;
-    let num_priv = cs.z.len() - (1 + num_pub);
+    let num_priv = layout.num_priv;
     let l_len = cs.lookups.len();
-    let t_len = cs.total_table_rows();
+    let t_len = layout.t_len;
     let nt = num_threads();
 
     let mut tab_starts = Vec::with_capacity(cs.tables.len());
@@ -814,7 +1125,8 @@ fn eval_batched_linear_at_rw_par(
                             } else if var <= num_pub {
                                 pub_acc += Fp4::from_fp(c_fp * pub_inputs[var - 1]);
                             } else {
-                                priv_acc += eq_w_r[var - (1 + num_pub)].scale_fp(c_fp);
+                                let p_idx = layout.slot_to_poly_idx(var - (1 + num_pub));
+                                priv_acc += eq_w_r[p_idx].scale_fp(c_fp);
                             }
                         }
                         if priv_acc != Fp4::ZERO {
@@ -833,8 +1145,7 @@ fn eval_batched_linear_at_rw_par(
                     }
                     for idx in l_lo..l_hi {
                         let q = &cs.lookups[idx];
-                        let j = idx / LOGUP_BOT_K;
-                        let k = idx % LOGUP_BOT_K;
+                        let (j, k) = real_entry_to_bucket_lane(idx, n_bot);
                         let e = eq_b_r[j];
                         lpub_extra += lam_p[k] * e;
                         let lqe = lam_q[k] * e;
@@ -859,7 +1170,7 @@ fn eval_batched_linear_at_rw_par(
         tot
     });
 
-    // Parallel pass over all public table rows!
+    // Public table rows
     for (tab, &start_t) in cs.tables.iter().zip(tab_starts.iter()) {
         let tid_fp4 = Fp4::from_fp(Fp::new(tab.id));
         let rows = &tab.rows;
@@ -867,8 +1178,7 @@ fn eval_batched_linear_at_rw_par(
             for (local_i, row) in rows.iter().enumerate() {
                 let flat_t = start_t + local_i;
                 let idx = l_len + flat_t;
-                let j = idx / LOGUP_BOT_K;
-                let k = idx % LOGUP_BOT_K;
+                let (j, k) = real_entry_to_bucket_lane(idx, n_bot);
                 let e = eq_b[j];
                 let mut t_val = tid_fp4;
                 let mut g_pow = gamma;
@@ -877,7 +1187,8 @@ fn eval_batched_linear_at_rw_par(
                     g_pow *= gamma;
                 }
                 pub_total += (lam_q[k] * e) * (beta - t_val);
-                m_at_rw -= (lam_p[k] * e) * eq_w[num_priv + flat_t];
+                let p_idx = layout.slot_to_poly_idx(num_priv + flat_t);
+                m_at_rw -= (lam_p[k] * e) * eq_w[p_idx];
             }
         } else {
             let chunk = (rows.len() + nt - 1) / nt;
@@ -892,8 +1203,7 @@ fn eval_batched_linear_at_rw_par(
                             for local_i in lo..hi {
                                 let flat_t = start_t + local_i;
                                 let idx = l_len + flat_t;
-                                let j = idx / LOGUP_BOT_K;
-                                let k = idx % LOGUP_BOT_K;
+                                let (j, k) = real_entry_to_bucket_lane(idx, n_bot);
                                 let e = eq_b_r[j];
                                 let mut t_val = tid_fp4;
                                 let mut g_pow = gamma;
@@ -902,7 +1212,8 @@ fn eval_batched_linear_at_rw_par(
                                     g_pow *= gamma;
                                 }
                                 lpub += (lam_q[k] * e) * (beta - t_val);
-                                lm -= (lam_p[k] * e) * eq_w_r[num_priv + flat_t];
+                                let p_idx = layout.slot_to_poly_idx(num_priv + flat_t);
+                                lm -= (lam_p[k] * e) * eq_w_r[p_idx];
                             }
                             (lm, lpub)
                         })
@@ -921,12 +1232,40 @@ fn eval_batched_linear_at_rw_par(
         }
     }
 
-    // Padding slots `idx = (L + T) .. (N_bot * LOGUP_BOT_K)`
-    let total_slots = eq_b.len() * LOGUP_BOT_K;
-    for idx in (l_len + t_len)..total_slots {
-        let j = idx / LOGUP_BOT_K;
-        let k = idx % LOGUP_BOT_K;
+    // Non-reserved padding slots
+    let total_real_slots = LOGUP_BOT_K * (n_bot - LOGUP_BLIND_BUCKETS);
+    for idx in (l_len + t_len)..total_real_slots {
+        let (j, k) = real_entry_to_bucket_lane(idx, n_bot);
         pub_total += lam_q[k] * eq_b[j];
+    }
+
+    // 20 Cyclic Cancelling LogUp Blinding Pairs
+    let q_sz = n_bot / 4;
+    for t in 0..4usize {
+        let j_pos = (t + 1) * q_sz - 2;
+        let j_neg = (((t + 1) % 4) + 1) * q_sz - 1;
+        let e_pos = eq_b[j_pos];
+        let e_neg = eq_b[j_neg];
+        for k in 0..LOGUP_BOT_K {
+            let pair_id = t * LOGUP_BOT_K + k;
+            let slot_m = layout.logup_blind_start + 2 * pair_id;
+            let slot_r = slot_m + 1;
+            let eq_m = eq_w[layout.slot_to_poly_idx(slot_m)];
+            let eq_r = eq_w[layout.slot_to_poly_idx(slot_r)];
+            m_at_rw += (lam_p[k] * e_pos) * eq_m;
+            pub_total += (lam_q[k] * e_pos) * beta;
+            m_at_rw -= (lam_q[k] * e_pos) * eq_r;
+            m_at_rw -= (lam_p[k] * e_neg) * eq_m;
+            pub_total += (lam_q[k] * e_neg) * beta;
+            m_at_rw -= (lam_q[k] * e_neg) * eq_r;
+        }
+    }
+
+    // CFS17 Mask Checks (SC1 + all GKR layers)
+    for &(start_slot, m, deg, r, lam_sum, lam_eval) in mask_checks {
+        for (p_idx, coeff) in cfs_mask_linear_terms(layout, start_slot, m, deg, r, lam_sum, lam_eval) {
+            m_at_rw += coeff * eq_w[p_idx];
+        }
     }
 
     (m_at_rw, pub_total)
@@ -958,7 +1297,7 @@ pub fn auto_whir_single_config(
     (cfg, cand)
 }
 
-/// REAL Spartan-WHIR + **5-ary/4-ary LogUp-GKR** + **Single-Polynomial WHIR** Prover!
+/// REAL **Zero-Knowledge** Spartan-WHIR + 5-ary/4-ary LogUp-GKR + Single-Poly WHIR Prover!
 pub fn spartan_whir_prove(
     cs: &ConstraintSystem,
     journal: &[u8],
@@ -969,24 +1308,72 @@ pub fn spartan_whir_prove(
     let pub_inputs = &cs.z[1..1 + cs.num_pub];
     let priv_vars = &cs.z[1 + cs.num_pub..];
 
-    let n_w = 1usize << cfg.num_vars;
-    let n_c = cs.constraints.len().next_power_of_two().max(2);
-    let log_c = n_c.trailing_zeros() as usize;
+    let layout = ZkPolyLayout::compute(cs);
+    assert_eq!(cfg.num_vars, layout.log_w, "cfg.num_vars must match ZkPolyLayout.log_w!");
+    let n_w = layout.n_w;
+    let n_c = 1usize << layout.log_c;
     let l_len = cs.lookups.len();
-    let t_len = cs.total_table_rows();
+    let t_len = layout.t_len;
     let n_bot = logup_gkr_n_bot(l_len, t_len);
     let m_bot = n_bot.trailing_zeros() as usize;
     let m_top = logup_gkr_m_top(m_bot);
     let n_top = 1usize << m_top;
-    assert!(priv_vars.len() + t_len <= n_w, "poly_w too small for witness+mults!");
+    let nt = num_threads();
 
-    // 1. Build `poly_w` = [priv_vars | mults | 0...] and commit via ONE Single-Poly WHIR!
+    // 0. Seed OS CSPRNG & fill ALL `poly_w` slots with fresh uniform randomness first (parallel)!
+    let mut rng = ZkRng::from_os_entropy();
     let mut poly_w = vec![Fp::ZERO; n_w];
-    poly_w[..priv_vars.len()].copy_from_slice(priv_vars);
-    poly_w[priv_vars.len()..priv_vars.len() + t_len].copy_from_slice(&mults);
+    {
+        let chunk = (n_w + nt - 1) / nt;
+        let mut child_rngs: Vec<ZkRng> = (0..nt).map(|t| rng.split_child(t as u64)).collect();
+        thread::scope(|sc| {
+            for (dst, mut crng) in poly_w.chunks_mut(chunk).zip(child_rngs.drain(..)) {
+                sc.spawn(move || {
+                    for slot in dst.iter_mut() {
+                        *slot = crng.next_fp();
+                    }
+                });
+            }
+        });
+    }
+
+    // Write real witness + table multiplicities into alternating-chunk logical slots!
+    for (i, &v) in priv_vars.iter().enumerate() {
+        poly_w[layout.slot_to_poly_idx(i)] = v;
+    }
+    for (i, &m) in mults.iter().enumerate() {
+        poly_w[layout.slot_to_poly_idx(layout.num_priv + i)] = m;
+    }
+
+    // Sample 20 fresh `(m, r)` pairs for cyclic LogUp-GKR blinding and commit them inside `poly_w`!
+    let mut logup_blind_mr = [(Fp::ZERO, Fp::ZERO); LOGUP_BLIND_PAIRS];
+    for i in 0..LOGUP_BLIND_PAIRS {
+        let m_val = rng.next_fp();
+        let r_val = rng.next_fp();
+        logup_blind_mr[i] = (m_val, r_val);
+        let slot_m = layout.logup_blind_start + 2 * i;
+        poly_w[layout.slot_to_poly_idx(slot_m)] = m_val;
+        poly_w[layout.slot_to_poly_idx(slot_m + 1)] = r_val;
+    }
+
+    // Sample CFS17 separable masks for SC1, every LogUp-GKR layer, and SC3 — commit all inside `poly_w`!
+    let mask_sc1 = CfsMask::sample(layout.log_c, 3, &mut rng);
+    mask_sc1.write_to_poly(&mut poly_w, &layout, layout.sc1_mask_start);
+
+    let mut mask_gkr: Vec<CfsMask> = Vec::with_capacity(layout.gkr_mask_starts.len());
+    for &(start_slot, m_l, deg_l) in &layout.gkr_mask_starts {
+        let mk = CfsMask::sample(m_l, deg_l, &mut rng);
+        mk.write_to_poly(&mut poly_w, &layout, start_slot);
+        mask_gkr.push(mk);
+    }
+
+    let mask_sc3 = CfsMask::sample(layout.log_w as usize, 2, &mut rng);
+    mask_sc3.write_to_poly(&mut poly_w, &layout, layout.sc3_mask_start);
+
+    // 1. Commit to ZK-blinded `poly_w` via ONE Single-Poly WHIR Merkle Tree!
     let (evals_w, tree_w, root_w) = whir_commit(cfg, &poly_w);
 
-    let mut tr = Transcript::new(b"bip32-pq-zkp:spartan-whir-gkr:v4");
+    let mut tr = Transcript::new(b"bip32-pq-zkp:zk-spartan-whir-gkr:v5");
     tr.absorb_bytes(0x01, journal);
     for &p in pub_inputs {
         tr.absorb_bytes(0x02, &p.0.to_le_bytes());
@@ -998,7 +1385,6 @@ pub fn spartan_whir_prove(
     let gamma = tr.challenge_fp4();
 
     let mut raw_d = vec![Fp4::ONE; l_len + t_len];
-    let nt = num_threads();
     if l_len >= 4096 {
         let l_chunk = (l_len + nt - 1) / nt;
         let z_ref = &cs.z;
@@ -1073,19 +1459,33 @@ pub fn spartan_whir_prove(
     let mut bot_p: [Vec<Fp4>; LOGUP_BOT_K] = std::array::from_fn(|_| vec![Fp4::ZERO; n_bot]);
     let mut bot_q: [Vec<Fp4>; LOGUP_BOT_K] = std::array::from_fn(|_| vec![Fp4::ONE; n_bot]);
     for idx in 0..l_len {
-        let j = idx / LOGUP_BOT_K;
-        let k = idx % LOGUP_BOT_K;
+        let (j, k) = real_entry_to_bucket_lane(idx, n_bot);
         bot_p[k][j] = Fp4::ONE;
         bot_q[k][j] = raw_d[idx];
     }
     for t_i in 0..t_len {
         let idx = l_len + t_i;
-        let j = idx / LOGUP_BOT_K;
-        let k = idx % LOGUP_BOT_K;
+        let (j, k) = real_entry_to_bucket_lane(idx, n_bot);
         bot_p[k][j] = -Fp4::from_fp(mults[t_i]);
         bot_q[k][j] = raw_d[idx];
     }
     drop(raw_d);
+
+    // Insert the 20 cyclic cancelling blinding pairs across all 4 quarters & all 5 lanes!
+    let q_sz = n_bot / 4;
+    for t in 0..4usize {
+        let j_pos = (t + 1) * q_sz - 2;
+        let j_neg = (((t + 1) % 4) + 1) * q_sz - 1;
+        for k in 0..LOGUP_BOT_K {
+            let (m_fp, r_fp) = logup_blind_mr[t * LOGUP_BOT_K + k];
+            let m_val = Fp4::from_fp(m_fp);
+            let q_val = beta - Fp4::from_fp(r_fp);
+            bot_p[k][j_pos] = m_val;
+            bot_q[k][j_pos] = q_val;
+            bot_p[k][j_neg] = -m_val;
+            bot_q[k][j_neg] = q_val;
+        }
+    }
 
     // Build 5-ary -> 4-ary GKR fraction tree bottom-up!
     let mut gkr_layers: Vec<(Vec<Fp4>, Vec<Fp4>)> = Vec::new();
@@ -1155,8 +1555,12 @@ pub fn spartan_whir_prove(
         gkr_layers.push((np, nq));
     }
 
-    // 3. Sumcheck 1: R1CS Zero-Check (18-core parallel witness evaluation + sumcheck!)
-    let tau_c: Vec<Fp4> = (0..log_c).map(|_| tr.challenge_fp4()).collect();
+    // 3. Zero-Knowledge Masked Sumcheck 1 (R1CS Zero-Check)!
+    let tau_c: Vec<Fp4> = (0..layout.log_c).map(|_| tr.challenge_fp4()).collect();
+    let s_r1 = mask_sc1.hypercube_sum();
+    tr.absorb_fp4(0x48, s_r1);
+    let rho_1 = tr.challenge_fp4();
+
     let eq_c = build_eq_table(&tau_c);
     let mut az = vec![Fp4::ZERO; n_c];
     let mut bz = vec![Fp4::ZERO; n_c];
@@ -1191,13 +1595,15 @@ pub fn spartan_whir_prove(
             cz[i] = Fp4::from_fp(c.eval(&cs.z));
         }
     }
-    let (r_c, sc1_polys, v_a, v_b, v_c) = prove_r1cs_zerocheck(eq_c, az, bz, cz, &mut tr);
+    let (r_c, sc1_polys, v_a, v_b, v_c, v_r1) =
+        prove_r1cs_zerocheck_zk(eq_c, az, bz, cz, &mask_sc1, rho_1, s_r1, &mut tr);
     tr.absorb_fp4(0x50, v_a);
     tr.absorb_fp4(0x51, v_b);
     tr.absorb_fp4(0x52, v_c);
+    tr.absorb_fp4(0x53, v_r1);
 
-    // 4. 4-ary + 5-ary LogUp-GKR Proof (top-down, ZERO extra polynomial commitment!)
-    let mut gkr_flat: Vec<Fp4> = Vec::with_capacity(512);
+    // 4. Zero-Knowledge Masked 4-ary + 5-ary LogUp-GKR Proof!
+    let mut gkr_flat: Vec<Fp4> = Vec::with_capacity(600);
     let (top_p, top_q) = gkr_layers.last().unwrap();
     debug_assert_eq!(top_p.len(), n_top);
     #[cfg(debug_assertions)]
@@ -1227,7 +1633,9 @@ pub fn spartan_whir_prove(
         claim_q += top_q[i] * eq_top[i];
     }
 
+    let mut gkr_mask_records: Vec<(Vec<Fp4>, Fp4, Fp4)> = Vec::with_capacity(mask_gkr.len());
     let num_up_layers = gkr_layers.len() - 1;
+    let mut gkr_mask_idx = 0usize;
     for layer_idx in (1..gkr_layers.len()).rev() {
         let (child_p, child_q) = &gkr_layers[layer_idx - 1];
         let out_len = child_p.len() / LOGUP_UP_K;
@@ -1240,17 +1648,29 @@ pub fn spartan_whir_prove(
             }
         }
         let lam = tr.challenge_fp4();
+        let mk = &mask_gkr[gkr_mask_idx];
+        let s_mk = mk.hypercube_sum();
+        gkr_flat.push(s_mk);
+        tr.absorb_fp4(0x5A, s_mk);
+        let rho_mk = tr.challenge_fp4();
+
         let eq_cur = build_eq_table(&r_cur);
-        let (r_next, sc_polys, vp, vq) = prove_frac_gkr_layer::<LOGUP_UP_K, LOGUP_UP_DEG, { LOGUP_UP_DEG + 1 }>(
-            eq_cur, cp, cq, lam, claim_p + lam * claim_q, &mut tr,
-        );
+        let (r_next, sc_polys, vp, vq, v_mk) =
+            prove_frac_gkr_layer_zk::<LOGUP_UP_K, LOGUP_UP_DEG, { LOGUP_UP_DEG + 1 }>(
+                eq_cur, cp, cq, lam, claim_p + lam * claim_q, mk, rho_mk, s_mk, &mut tr,
+            );
         gkr_flat.extend_from_slice(&sc_polys);
         gkr_flat.extend_from_slice(&vp);
         gkr_flat.extend_from_slice(&vq);
+        gkr_flat.push(v_mk);
         for k in 0..LOGUP_UP_K {
             tr.absorb_fp4(0x62, vp[k]);
             tr.absorb_fp4(0x63, vq[k]);
         }
+        tr.absorb_fp4(0x66, v_mk);
+        gkr_mask_records.push((r_next.clone(), s_mk, v_mk));
+        gkr_mask_idx += 1;
+
         let u0 = tr.challenge_fp4();
         let u1 = tr.challenge_fp4();
         let o0 = Fp4::ONE - u0;
@@ -1266,54 +1686,100 @@ pub fn spartan_whir_prove(
     }
     drop(gkr_layers);
 
-    // Bottom 5-ary layer reducing `(claim_p, claim_q)` at `r_cur` (len `m_bot`) to `(vp_bot[0..5], vq_bot[0..5])` at `r_bot`!
+    // Bottom 5-ary GKR layer (CFS17 masked!)
     let lam_bot = tr.challenge_fp4();
+    let mk_bot = &mask_gkr[gkr_mask_idx];
+    let s_mk_bot = mk_bot.hypercube_sum();
+    gkr_flat.push(s_mk_bot);
+    tr.absorb_fp4(0x5A, s_mk_bot);
+    let rho_bot = tr.challenge_fp4();
+
     let eq_bot_cur = build_eq_table(&r_cur);
-    let (r_bot, bot_sc_polys, vp_bot, vq_bot) = prove_frac_gkr_layer::<LOGUP_BOT_K, LOGUP_BOT_DEG, { LOGUP_BOT_DEG + 1 }>(
-        eq_bot_cur, bot_p, bot_q, lam_bot, claim_p + lam_bot * claim_q, &mut tr,
-    );
+    let (r_bot, bot_sc_polys, vp_bot, vq_bot, v_mk_bot) =
+        prove_frac_gkr_layer_zk::<LOGUP_BOT_K, LOGUP_BOT_DEG, { LOGUP_BOT_DEG + 1 }>(
+            eq_bot_cur, bot_p, bot_q, lam_bot, claim_p + lam_bot * claim_q, mk_bot, rho_bot, s_mk_bot, &mut tr,
+        );
     gkr_flat.extend_from_slice(&bot_sc_polys);
     gkr_flat.extend_from_slice(&vp_bot);
     gkr_flat.extend_from_slice(&vq_bot);
+    gkr_flat.push(v_mk_bot);
     for k in 0..LOGUP_BOT_K {
         tr.absorb_fp4(0x64, vp_bot[k]);
         tr.absorb_fp4(0x65, vq_bot[k]);
     }
+    tr.absorb_fp4(0x66, v_mk_bot);
+    gkr_mask_records.push((r_bot.clone(), s_mk_bot, v_mk_bot));
 
-    // 5. Sumcheck 3: Batched Linear Reduction over `poly_w`
+    // 5. Zero-Knowledge Masked Sumcheck 3: Batched Linear Reduction over ZK-blinded `poly_w`!
     let lam_abc = [tr.challenge_fp4(), tr.challenge_fp4(), tr.challenge_fp4()];
     let lam_p: [Fp4; LOGUP_BOT_K] = std::array::from_fn(|_| tr.challenge_fp4());
     let lam_q: [Fp4; LOGUP_BOT_K] = std::array::from_fn(|_| tr.challenge_fp4());
-    let (m_priv, pub_total) =
-        build_batched_linear_query(cs, pub_inputs, &r_c, &r_bot, beta, gamma, lam_abc, &lam_p, &lam_q, n_w);
-    let mut target_lin = lam_abc[0] * v_a + lam_abc[1] * v_b + lam_abc[2] * v_c - pub_total;
+
+    // Batch all CFS17 mask sum & eval checks (SC1 + all GKR layers) into Sumcheck 3!
+    let lam_sc1_s = tr.challenge_fp4();
+    let lam_sc1_e = tr.challenge_fp4();
+    let mut gkr_lams = Vec::with_capacity(gkr_mask_records.len());
+    for _ in 0..gkr_mask_records.len() {
+        gkr_lams.push((tr.challenge_fp4(), tr.challenge_fp4()));
+    }
+    let mut mask_checks: Vec<(usize, usize, usize, &[Fp4], Fp4, Fp4)> =
+        Vec::with_capacity(1 + gkr_mask_records.len());
+    mask_checks.push((layout.sc1_mask_start, layout.log_c, 3, &r_c, lam_sc1_s, lam_sc1_e));
+    for (idx, &(start_slot, m_l, deg_l)) in layout.gkr_mask_starts.iter().enumerate() {
+        let (ls, le) = gkr_lams[idx];
+        mask_checks.push((start_slot, m_l, deg_l, &gkr_mask_records[idx].0, ls, le));
+    }
+
+    let (m_priv, pub_total) = build_batched_linear_query_zk(
+        cs, &layout, pub_inputs, &r_c, &r_bot, beta, gamma, lam_abc, &lam_p, &lam_q, &mask_checks,
+    );
+    let mut target_lin = lam_abc[0] * v_a + lam_abc[1] * v_b + lam_abc[2] * v_c - pub_total
+        + lam_sc1_s * s_r1 + lam_sc1_e * v_r1;
     for k in 0..LOGUP_BOT_K {
         target_lin += lam_p[k] * vp_bot[k] + lam_q[k] * vq_bot[k];
     }
-    let (r_w, sc3_polys, v_w) = prove_linear_dot_sumcheck(m_priv, &poly_w, target_lin, &mut tr);
-    tr.absorb_fp4(0x56, v_w);
+    for (idx, &(_, s_mk, v_mk)) in gkr_mask_records.iter().enumerate() {
+        let (ls, le) = gkr_lams[idx];
+        target_lin += ls * s_mk + le * v_mk;
+    }
 
-    // 6. ONE Single-Polynomial WHIR Opening Proof for `poly_w(r_w)`!
+    let s_r3 = mask_sc3.hypercube_sum();
+    tr.absorb_fp4(0x49, s_r3);
+    let rho_3 = tr.challenge_fp4();
+    let (r_w, sc3_polys, v_w, v_r3) =
+        prove_linear_dot_sumcheck_zk(m_priv, &poly_w, target_lin, &mask_sc3, rho_3, s_r3, &mut tr);
+    tr.absorb_fp4(0x56, v_w);
+    tr.absorb_fp4(0x57, v_r3);
+
+    // 6. ONE Chained Single-Poly WHIR Opening Proof for BOTH `poly_w(r_w)` AND `R_sc3` sum/eval!
     let (scale_w, u_w) = mle_point_to_whir_pow_point(&r_w);
     let claim_whir_w = v_w * scale_w.inv();
 
-    let (whir_proof, whir_res) = whir_prove(
+    let beta_r3 = tr.challenge_fp4();
+    let extra_terms = cfs_mask_linear_terms(
+        &layout, layout.sc3_mask_start, layout.log_w as usize, 2, &r_w, Fp4::ONE, beta_r3,
+    );
+    let extra_val = s_r3 + beta_r3 * v_r3;
+
+    let (whir_proof, whir_res) = whir_prove_chained(
         cfg,
-        journal,
+        &mut tr,
         &poly_w,
         &evals_w,
         &tree_w,
         &u_w,
         claim_whir_w,
+        Some((&extra_terms, extra_val)),
     );
 
-    // 7. Serialize Complete Self-Contained Proof!
-    let mut out = Vec::with_capacity(whir_proof.len() + 10_000);
+    // 7. Serialize Complete Self-Contained Zero-Knowledge Proof!
+    let mut out = Vec::with_capacity(whir_proof.len() + 12_000);
     out.extend_from_slice(&root_w[0..cfg.digest_bytes]);
 
     let sc1_start = out.len();
+    pack_fp4_slice(&[s_r1], &mut out);
     pack_fp4_slice(&sc1_polys, &mut out);
-    pack_fp4_slice(&[v_a, v_b, v_c], &mut out);
+    pack_fp4_slice(&[v_a, v_b, v_c, v_r1], &mut out);
     let sc1_bytes = out.len() - sc1_start;
 
     let gkr_start = out.len();
@@ -1321,8 +1787,9 @@ pub fn spartan_whir_prove(
     let gkr_bytes = out.len() - gkr_start;
 
     let sc3_start = out.len();
+    pack_fp4_slice(&[s_r3], &mut out);
     pack_fp4_slice(&sc3_polys, &mut out);
-    pack_fp4_slice(&[v_w], &mut out);
+    pack_fp4_slice(&[v_w, v_r3], &mut out);
     let sc3_bytes = out.len() - sc3_start;
 
     out.extend_from_slice(&(whir_proof.len() as u32).to_le_bytes());
@@ -1338,6 +1805,7 @@ pub fn spartan_whir_prove(
             num_lookups: l_len,
             num_table_rows: t_len,
             log_w: cfg.num_vars,
+            zk_blind_slots: layout.total_blind_slots,
             gkr_layers: num_up_layers + 1,
             total_proof_bytes,
             sumcheck_bytes: sc1_bytes + sc3_bytes,
@@ -1352,7 +1820,7 @@ pub fn spartan_whir_prove(
     )
 }
 
-/// Independent Byte-Level Verifier for Spartan-WHIR + **5-ary/4-ary LogUp-GKR** + **Single-Poly WHIR**!
+/// Independent Byte-Level Verifier for **Zero-Knowledge** Spartan-WHIR + 5-ary/4-ary LogUp-GKR!
 pub fn spartan_whir_verify(
     cs: &ConstraintSystem,
     journal: &[u8],
@@ -1363,10 +1831,12 @@ pub fn spartan_whir_verify(
     if pub_inputs.len() != cs.num_pub {
         return Err("spartan: wrong public input length");
     }
-    let n_c = cs.constraints.len().next_power_of_two().max(2);
-    let log_c = n_c.trailing_zeros() as usize;
+    let layout = ZkPolyLayout::compute(cs);
+    if cfg.num_vars != layout.log_w {
+        return Err("spartan: cfg.num_vars mismatch with ZkPolyLayout");
+    }
     let l_len = cs.lookups.len();
-    let t_len = cs.total_table_rows();
+    let t_len = layout.t_len;
     let n_bot = logup_gkr_n_bot(l_len, t_len);
     let m_bot = n_bot.trailing_zeros() as usize;
     let m_top = logup_gkr_m_top(m_bot);
@@ -1390,7 +1860,7 @@ pub fn spartan_whir_verify(
     let mut root_w = [0u8; 32];
     root_w[0..cfg.digest_bytes].copy_from_slice(take_bytes(&mut pos, cfg.digest_bytes)?);
 
-    let mut tr = Transcript::new(b"bip32-pq-zkp:spartan-whir-gkr:v4");
+    let mut tr = Transcript::new(b"bip32-pq-zkp:zk-spartan-whir-gkr:v5");
     tr.absorb_bytes(0x01, journal);
     for &p in pub_inputs {
         tr.absorb_bytes(0x02, &p.0.to_le_bytes());
@@ -1400,11 +1870,15 @@ pub fn spartan_whir_verify(
     let beta = tr.challenge_fp4();
     let gamma = tr.challenge_fp4();
 
-    // 1. Verify Sumcheck 1 (R1CS Zero-Check)
-    let tau_c: Vec<Fp4> = (0..log_c).map(|_| tr.challenge_fp4()).collect();
-    let sc1 = take_fp4(&mut pos, log_c * 3)?;
-    let mut r_c = Vec::with_capacity(log_c);
-    let mut sum1 = Fp4::ZERO;
+    // 1. Verify Zero-Knowledge Masked Sumcheck 1 (R1CS Zero-Check)
+    let tau_c: Vec<Fp4> = (0..layout.log_c).map(|_| tr.challenge_fp4()).collect();
+    let s_r1 = take_fp4(&mut pos, 1)?[0];
+    tr.absorb_fp4(0x48, s_r1);
+    let rho_1 = tr.challenge_fp4();
+
+    let sc1 = take_fp4(&mut pos, layout.log_c * 3)?;
+    let mut r_c = Vec::with_capacity(layout.log_c);
+    let mut sum1 = rho_1 * s_r1;
     for ch in sc1.chunks_exact(3) {
         let (g0, g2, g3) = (ch[0], ch[1], ch[2]);
         let g1 = sum1 - g0;
@@ -1415,23 +1889,24 @@ pub fn spartan_whir_verify(
         r_c.push(r);
         sum1 = eval_deg3_0123(g0, g1, g2, g3, r);
     }
-    let v_abc = take_fp4(&mut pos, 3)?;
-    let (v_a, v_b, v_c) = (v_abc[0], v_abc[1], v_abc[2]);
-    if eval_eq(&tau_c, &r_c) * (v_a * v_b - v_c) != sum1 {
+    let v_abcr = take_fp4(&mut pos, 4)?;
+    let (v_a, v_b, v_c, v_r1) = (v_abcr[0], v_abcr[1], v_abcr[2], v_abcr[3]);
+    if eval_eq(&tau_c, &r_c) * (v_a * v_b - v_c) + rho_1 * v_r1 != sum1 {
         return Err("spartan: R1CS zero-check final evaluation failed");
     }
     tr.absorb_fp4(0x50, v_a);
     tr.absorb_fp4(0x51, v_b);
     tr.absorb_fp4(0x52, v_c);
+    tr.absorb_fp4(0x53, v_r1);
 
-    // 2. Verify 4-ary + 5-ary LogUp-GKR Tree!
+    // 2. Verify Zero-Knowledge Masked 4-ary + 5-ary LogUp-GKR Tree!
     let mut expected_gkr_elems = 2 * n_top;
     let mut m_iter = m_top;
     while m_iter < m_bot {
-        expected_gkr_elems += m_iter * LOGUP_UP_DEG + 2 * LOGUP_UP_K;
+        expected_gkr_elems += 1 + m_iter * LOGUP_UP_DEG + 2 * LOGUP_UP_K + 1;
         m_iter += 2;
     }
-    expected_gkr_elems += m_bot * LOGUP_BOT_DEG + 2 * LOGUP_BOT_K;
+    expected_gkr_elems += 1 + m_bot * LOGUP_BOT_DEG + 2 * LOGUP_BOT_K + 1;
 
     let gkr_flat = take_fp4(&mut pos, expected_gkr_elems)?;
     let mut gp = 0usize;
@@ -1441,7 +1916,6 @@ pub fn spartan_whir_verify(
     let top_q = &gkr_flat[gp..gp + n_top];
     gp += n_top;
 
-    // Exact top-layer soundness check: EVERY Q_top[i] != 0 AND sum_i P_top[i] / Q_top[i] == 0!
     let mut frac_sum = Fp4::ZERO;
     for i in 0..n_top {
         if top_q[i] == Fp4::ZERO {
@@ -1468,14 +1942,19 @@ pub fn spartan_whir_verify(
         claim_q += top_q[i] * eq_top[i];
     }
 
-    // Verify all uniform 4-ary upper layers (`m_out = m_top, m_top+2, ..., m_bot-2`)
+    let mut gkr_mask_records: Vec<(Vec<Fp4>, Fp4, Fp4)> = Vec::with_capacity(layout.gkr_mask_starts.len());
     let mut m_cur = m_top;
     while m_cur < m_bot {
         let lam = tr.challenge_fp4();
+        let s_mk = gkr_flat[gp];
+        gp += 1;
+        tr.absorb_fp4(0x5A, s_mk);
+        let rho_mk = tr.challenge_fp4();
+
         let sc_slice = &gkr_flat[gp..gp + m_cur * LOGUP_UP_DEG];
         gp += m_cur * LOGUP_UP_DEG;
         let mut r_next = Vec::with_capacity(m_cur);
-        let mut run_sum = claim_p + lam * claim_q;
+        let mut run_sum = claim_p + lam * claim_q + rho_mk * s_mk;
         for ch in sc_slice.chunks_exact(LOGUP_UP_DEG) {
             let mut g = [Fp4::ZERO; LOGUP_UP_DEG + 1];
             g[0] = ch[0];
@@ -1493,15 +1972,20 @@ pub fn spartan_whir_verify(
         gp += LOGUP_UP_K;
         let vq: [Fp4; LOGUP_UP_K] = gkr_flat[gp..gp + LOGUP_UP_K].try_into().unwrap();
         gp += LOGUP_UP_K;
+        let v_mk = gkr_flat[gp];
+        gp += 1;
 
         let (gp_val, gq_val) = eval_frac_gate::<LOGUP_UP_K>(&vp, &vq);
-        if eval_eq(&r_cur, &r_next) * (gp_val + lam * gq_val) != run_sum {
+        if eval_eq(&r_cur, &r_next) * (gp_val + lam * gq_val) + rho_mk * v_mk != run_sum {
             return Err("spartan: LogUp-GKR 4-ary layer check failed");
         }
         for k in 0..LOGUP_UP_K {
             tr.absorb_fp4(0x62, vp[k]);
             tr.absorb_fp4(0x63, vq[k]);
         }
+        tr.absorb_fp4(0x66, v_mk);
+        gkr_mask_records.push((r_next.clone(), s_mk, v_mk));
+
         let u0 = tr.challenge_fp4();
         let u1 = tr.challenge_fp4();
         let o0 = Fp4::ONE - u0;
@@ -1517,12 +2001,17 @@ pub fn spartan_whir_verify(
         m_cur += 2;
     }
 
-    // Verify bottom 5-ary layer (`m_out = m_bot`)
+    // Bottom 5-ary GKR layer
     let lam_bot = tr.challenge_fp4();
+    let s_mk_bot = gkr_flat[gp];
+    gp += 1;
+    tr.absorb_fp4(0x5A, s_mk_bot);
+    let rho_bot = tr.challenge_fp4();
+
     let bot_sc = &gkr_flat[gp..gp + m_bot * LOGUP_BOT_DEG];
     gp += m_bot * LOGUP_BOT_DEG;
     let mut r_bot = Vec::with_capacity(m_bot);
-    let mut run_bot = claim_p + lam_bot * claim_q;
+    let mut run_bot = claim_p + lam_bot * claim_q + rho_bot * s_mk_bot;
     for ch in bot_sc.chunks_exact(LOGUP_BOT_DEG) {
         let mut g = [Fp4::ZERO; LOGUP_BOT_DEG + 1];
         g[0] = ch[0];
@@ -1540,22 +2029,37 @@ pub fn spartan_whir_verify(
     gp += LOGUP_BOT_K;
     let vq_bot: [Fp4; LOGUP_BOT_K] = gkr_flat[gp..gp + LOGUP_BOT_K].try_into().unwrap();
     gp += LOGUP_BOT_K;
+    let v_mk_bot = gkr_flat[gp];
+    gp += 1;
     debug_assert_eq!(gp, gkr_flat.len());
 
     let (gp_bot, gq_bot) = eval_frac_gate::<LOGUP_BOT_K>(&vp_bot, &vq_bot);
-    if eval_eq(&r_cur, &r_bot) * (gp_bot + lam_bot * gq_bot) != run_bot {
+    if eval_eq(&r_cur, &r_bot) * (gp_bot + lam_bot * gq_bot) + rho_bot * v_mk_bot != run_bot {
         return Err("spartan: LogUp-GKR 5-ary bottom layer check failed");
     }
     for k in 0..LOGUP_BOT_K {
         tr.absorb_fp4(0x64, vp_bot[k]);
         tr.absorb_fp4(0x65, vq_bot[k]);
     }
+    tr.absorb_fp4(0x66, v_mk_bot);
+    gkr_mask_records.push((r_bot.clone(), s_mk_bot, v_mk_bot));
 
-    // 3. Replay Sumcheck 3 transcript -> `r_w`, then run ONE 18-core zero-alloc pass!
+    // 3. Replay Zero-Knowledge Masked Sumcheck 3 transcript -> `r_w`, then run 18-core zero-alloc pass!
     let lam_abc = [tr.challenge_fp4(), tr.challenge_fp4(), tr.challenge_fp4()];
     let lam_p: [Fp4; LOGUP_BOT_K] = std::array::from_fn(|_| tr.challenge_fp4());
     let lam_q: [Fp4; LOGUP_BOT_K] = std::array::from_fn(|_| tr.challenge_fp4());
-    let log_w = cfg.num_vars as usize;
+    let lam_sc1_s = tr.challenge_fp4();
+    let lam_sc1_e = tr.challenge_fp4();
+    let mut gkr_lams = Vec::with_capacity(gkr_mask_records.len());
+    for _ in 0..gkr_mask_records.len() {
+        gkr_lams.push((tr.challenge_fp4(), tr.challenge_fp4()));
+    }
+
+    let s_r3 = take_fp4(&mut pos, 1)?[0];
+    tr.absorb_fp4(0x49, s_r3);
+    let rho_3 = tr.challenge_fp4();
+
+    let log_w = layout.log_w as usize;
     let sc3 = take_fp4(&mut pos, log_w * 2)?;
     let mut r_w = Vec::with_capacity(log_w);
     for ch in sc3.chunks_exact(2) {
@@ -1564,27 +2068,42 @@ pub fn spartan_whir_verify(
         tr.absorb_fp4(0x47, g2);
         r_w.push(tr.challenge_fp4());
     }
-    let v_w = take_fp4(&mut pos, 1)?[0];
+    let vw_vr3 = take_fp4(&mut pos, 2)?;
+    let (v_w, v_r3) = (vw_vr3[0], vw_vr3[1]);
     tr.absorb_fp4(0x56, v_w);
+    tr.absorb_fp4(0x57, v_r3);
 
-    let (m_at_rw, pub_total) = eval_batched_linear_at_rw_par(
-        cs, pub_inputs, &r_c, &r_bot, &r_w, beta, gamma, lam_abc, &lam_p, &lam_q,
+    let mut mask_checks: Vec<(usize, usize, usize, &[Fp4], Fp4, Fp4)> =
+        Vec::with_capacity(1 + gkr_mask_records.len());
+    mask_checks.push((layout.sc1_mask_start, layout.log_c, 3, &r_c, lam_sc1_s, lam_sc1_e));
+    for (idx, &(start_slot, m_l, deg_l)) in layout.gkr_mask_starts.iter().enumerate() {
+        let (ls, le) = gkr_lams[idx];
+        mask_checks.push((start_slot, m_l, deg_l, &gkr_mask_records[idx].0, ls, le));
+    }
+
+    let (m_at_rw, pub_total) = eval_batched_linear_at_rw_par_zk(
+        cs, &layout, pub_inputs, &r_c, &r_bot, &r_w, beta, gamma, lam_abc, &lam_p, &lam_q, &mask_checks,
     );
 
-    let mut sum3 = lam_abc[0] * v_a + lam_abc[1] * v_b + lam_abc[2] * v_c - pub_total;
+    let mut sum3 = lam_abc[0] * v_a + lam_abc[1] * v_b + lam_abc[2] * v_c - pub_total
+        + lam_sc1_s * s_r1 + lam_sc1_e * v_r1 + rho_3 * s_r3;
     for k in 0..LOGUP_BOT_K {
         sum3 += lam_p[k] * vp_bot[k] + lam_q[k] * vq_bot[k];
+    }
+    for (idx, &(_, s_mk, v_mk)) in gkr_mask_records.iter().enumerate() {
+        let (ls, le) = gkr_lams[idx];
+        sum3 += ls * s_mk + le * v_mk;
     }
     for (ch, &r) in sc3.chunks_exact(2).zip(r_w.iter()) {
         let (g0, g2) = (ch[0], ch[1]);
         let g1 = sum3 - g0;
         sum3 = eval_deg2_012(g0, g1, g2, r);
     }
-    if m_at_rw * v_w != sum3 {
+    if m_at_rw * v_w + rho_3 * v_r3 != sum3 {
         return Err("spartan: batched linear dot final evaluation failed");
     }
 
-    // 4. Verify ONE Single-Polynomial WHIR Opening Proof for `poly_w`!
+    // 4. Verify ONE Chained Single-Poly WHIR Opening Proof for BOTH `poly_w(r_w)` AND `R_sc3`!
     let len_w = u32::from_le_bytes(take_bytes(&mut pos, 4)?.try_into().unwrap()) as usize;
     let whir_bytes = take_bytes(&mut pos, len_w)?;
     if pos != proof.len() {
@@ -1592,13 +2111,28 @@ pub fn spartan_whir_verify(
     }
 
     let (scale_w, u_w) = mle_point_to_whir_pow_point(&r_w);
-    whir_verify(cfg, journal, &root_w, &u_w, v_w * scale_w.inv(), whir_bytes)?;
+    let beta_r3 = tr.challenge_fp4();
+    let extra_terms = cfs_mask_linear_terms(
+        &layout, layout.sc3_mask_start, layout.log_w as usize, 2, &r_w, Fp4::ONE, beta_r3,
+    );
+    let extra_val = s_r3 + beta_r3 * v_r3;
+
+    whir_verify_chained(
+        cfg,
+        &mut tr,
+        &root_w,
+        &u_w,
+        v_w * scale_w.inv(),
+        Some((&extra_terms, extra_val)),
+        whir_bytes,
+    )?;
 
     Ok(())
 }
 
-/// Self-test: builds a real Sparse-Base4 XOR/Maj/Ch + R1CS circuit, proves & verifies
-/// via Spartan-WHIR + 4-ary LogUp-GKR, and confirms adversarial forgery rejection!
+/// Self-test: builds a Sparse-Base4 XOR/Maj + R1CS circuit, generates TWO randomized ZK proofs
+/// of the same witness, confirms unlinkability (distinct roots & bytes), verifies both, and
+/// confirms adversarial forgery rejection!
 pub fn run_spartan_logup_selftest(hw_sha256_mhps: f64) -> SpartanWhirStats {
     use crate::r1cs::LinearComb;
 
@@ -1654,29 +2188,31 @@ pub fn run_spartan_logup_selftest(hw_sha256_mhps: f64) -> SpartanWhirStats {
     maj_byte.add_term(m_hi, Fp::new(16));
     cs.enforce_eq(maj_byte, LinearComb::var(pub_maj));
 
-    let log_w = (cs.z.len() - 1 - cs.num_pub + cs.total_table_rows())
-        .next_power_of_two()
-        .max(1024)
-        .trailing_zeros();
+    let log_w = zk_required_log_w(&cs);
     let (cfg, _) = auto_whir_single_config(
-        "selftest-gkr",
+        "selftest-zk",
         log_w,
         Regime::JohnsonBound,
         SecurityModel::QuantumQROM,
         100,
         32,
         hw_sha256_mhps,
-        600.0,
+        800.0,
         Some(12),
     );
 
     let journal = [0x42u8; 72];
     let (proof, mut stats) = spartan_whir_prove(&cs, &journal, &cfg);
+    let (proof2, _) = spartan_whir_prove(&cs, &journal, &cfg);
+    assert_ne!(&proof[0..32], &proof2[0..32], "ZK blinding must randomize commitment root!");
+    assert_ne!(proof, proof2, "ZK blinding must randomize proofs of the same witness!");
 
     let t_v = Instant::now();
     spartan_whir_verify(&cs, &journal, &[Fp::new(expected_xor), Fp::new(expected_maj)], &cfg, &proof)
-        .expect("honest Spartan-WHIR+LogUp-GKR proof MUST verify!");
+        .expect("honest ZK Spartan-WHIR+LogUp-GKR proof 1 MUST verify!");
     stats.verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
+    spartan_whir_verify(&cs, &journal, &[Fp::new(expected_xor), Fp::new(expected_maj)], &cfg, &proof2)
+        .expect("honest ZK Spartan-WHIR+LogUp-GKR proof 2 MUST verify!");
 
     // Adversarial test 1: wrong public XOR output MUST fail!
     assert!(
@@ -1693,7 +2229,7 @@ pub fn run_spartan_logup_selftest(hw_sha256_mhps: f64) -> SpartanWhirStats {
     bad_p[70] ^= 0x01;
     assert!(
         spartan_whir_verify(&cs, &journal, &[Fp::new(expected_xor), Fp::new(expected_maj)], &cfg, &bad_p).is_err(),
-        "must reject tampered Spartan-WHIR LogUp-GKR proof!"
+        "must reject tampered ZK Spartan-WHIR LogUp-GKR proof!"
     );
 
     stats

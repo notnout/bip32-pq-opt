@@ -365,6 +365,40 @@ pub fn whir_commit(
     (evals_br, tree0, root0)
 }
 
+/// Absorb complete `WhirConfig` parameters into the Fiat-Shamir transcript so no schedule
+/// parameter (`num_vars`, `digest_bytes`, `ood_samples`, `fold_ks`, rates, queries, PoW) can float unbound!
+fn absorb_whir_config(tr: &mut Transcript, cfg: &WhirConfig) {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(&cfg.num_vars.to_le_bytes());
+    buf.extend_from_slice(&(cfg.digest_bytes as u32).to_le_bytes());
+    buf.extend_from_slice(&(cfg.ood_samples as u32).to_le_bytes());
+    buf.extend_from_slice(&(cfg.fold_ks.len() as u32).to_le_bytes());
+    for &k in &cfg.fold_ks {
+        buf.extend_from_slice(&k.to_le_bytes());
+    }
+    for &r in &cfg.inv_rate_log2s {
+        buf.extend_from_slice(&r.to_le_bytes());
+    }
+    for &q in &cfg.queries {
+        buf.extend_from_slice(&(q as u32).to_le_bytes());
+    }
+    for &p in &cfg.pow_bits {
+        buf.extend_from_slice(&p.to_le_bytes());
+    }
+    tr.absorb_bytes(0x05, &buf);
+}
+
+/// Sample a uniform OOD evaluation point `z ∈ F_{p^4} \ F_p` (strictly disjoint from evaluation domain `L ⊂ F_p`!).
+#[inline]
+fn challenge_ood_fp4(tr: &mut Transcript) -> Fp4 {
+    loop {
+        let z = tr.challenge_fp4();
+        if z.0[1] != Fp::ZERO || z.0[2] != Fp::ZERO || z.0[3] != Fp::ZERO {
+            return z;
+        }
+    }
+}
+
 /// Generate a REAL serialized WHIR proof (`Vec<u8>`) proving `f(z) == claimed_v` bound to `journal`.
 pub fn whir_prove(
     cfg: &WhirConfig,
@@ -375,6 +409,24 @@ pub fn whir_prove(
     z: &[Fp4],
     claimed_v: Fp4,
 ) -> (Vec<u8>, WhirBenchResult) {
+    let mut tr = Transcript::new(b"bip32-pq-zkp:whir-pcs:v2");
+    tr.absorb_bytes(0x01, journal);
+    whir_prove_chained(cfg, &mut tr, coeffs0, evals0_br, tree0, z, claimed_v, None)
+}
+
+/// Chained-transcript WHIR Prover supporting an optional batched sparse linear claim
+/// `extra_sparse = Some((terms, claimed_val))` (used to verify CFS17 Sumcheck-3 ZK mask openings
+/// inside the exact same WHIR proof with ZERO extra Merkle trees or leaves!).
+pub fn whir_prove_chained(
+    cfg: &WhirConfig,
+    tr: &mut Transcript,
+    coeffs0: &[Fp],
+    evals0_br: &[Fp],
+    tree0: &OctopusMerkleTree,
+    z: &[Fp4],
+    claimed_v: Fp4,
+    extra_sparse: Option<(&[(usize, Fp4)], Fp4)>,
+) -> (Vec<u8>, WhirBenchResult) {
     let t_prove = Instant::now();
     let num_rounds = cfg.fold_ks.len();
     assert!(num_rounds >= 1);
@@ -382,8 +434,7 @@ pub fn whir_prove(
     assert_eq!(cfg.queries.len(), num_rounds);
     assert_eq!(cfg.pow_bits.len(), num_rounds);
 
-    let mut tr = Transcript::new(b"bip32-pq-zkp:whir-pcs:v1");
-    tr.absorb_bytes(0x01, journal);
+    absorb_whir_config(tr, cfg);
     let root0 = tree0.root();
     tr.absorb_bytes(0x02, &root0[0..cfg.digest_bytes]);
     for &zi in z {
@@ -401,6 +452,14 @@ pub fn whir_prove(
     let mut cur_coeffs: Vec<Fp4> = coeffs0.iter().map(|&c| Fp4::from_fp(c)).collect();
     let mut cur_weight = build_pow_eq_table(z);
     let mut cur_sum = claimed_v;
+    if let Some((terms, extra_val)) = extra_sparse {
+        tr.absorb_fp4(0x06, extra_val);
+        let gamma_extra = tr.challenge_fp4();
+        for &(idx, coeff) in terms {
+            cur_weight[idx] += gamma_extra * coeff;
+        }
+        cur_sum += gamma_extra * extra_val;
+    }
     let mut cur_vars = cfg.num_vars;
 
     // Track previous round's committed codeword + Merkle tree for STIR opening
@@ -423,7 +482,7 @@ pub fn whir_prove(
             &mut cur_weight,
             &mut cur_sum,
             cfg.fold_ks[0],
-            &mut tr,
+            tr,
             &mut sc_polys,
         );
         let flat: Vec<Fp4> = sc_polys.iter().flat_map(|&(a, b)| [a, b]).collect();
@@ -446,11 +505,11 @@ pub fn whir_prove(
         w_out.push_bytes(&root_r[0..cfg.digest_bytes]);
         tr.absorb_bytes(0x20, &root_r[0..cfg.digest_bytes]);
 
-        // OOD samples on current folded polynomial `cur_coeffs`
+        // OOD samples on current folded polynomial `cur_coeffs` (strictly outside domain `L ⊂ F_p`!)
         let mut ood_pts = Vec::with_capacity(cfg.ood_samples);
         let mut ood_vals = Vec::with_capacity(cfg.ood_samples);
         for _ in 0..cfg.ood_samples {
-            let z_ood = tr.challenge_fp4();
+            let z_ood = challenge_ood_fp4(tr);
             let v_ood = eval_univariate_fp4(&cur_coeffs, z_ood);
             ood_pts.push(z_ood);
             ood_vals.push(v_ood);
@@ -544,7 +603,7 @@ pub fn whir_prove(
             &mut cur_weight,
             &mut cur_sum,
             cfg.fold_ks[r],
-            &mut tr,
+            tr,
             &mut sc_polys,
         );
         let flat: Vec<Fp4> = sc_polys.iter().flat_map(|&(a, b)| [a, b]).collect();
@@ -641,10 +700,24 @@ pub fn whir_verify(
     claimed_v: Fp4,
     proof_bytes: &[u8],
 ) -> Result<usize, &'static str> {
+    let mut tr = Transcript::new(b"bip32-pq-zkp:whir-pcs:v2");
+    tr.absorb_bytes(0x01, journal);
+    whir_verify_chained(cfg, &mut tr, root0, z, claimed_v, None, proof_bytes)
+}
+
+/// Independent Chained-Transcript WHIR Verifier (supports optional batched sparse linear claim).
+pub fn whir_verify_chained(
+    cfg: &WhirConfig,
+    tr: &mut Transcript,
+    root0: &[u8; 32],
+    z: &[Fp4],
+    claimed_v: Fp4,
+    extra_sparse: Option<(&[(usize, Fp4)], Fp4)>,
+    proof_bytes: &[u8],
+) -> Result<usize, &'static str> {
     let num_rounds = cfg.fold_ks.len();
     let mut rd = ProofReader::new(proof_bytes);
-    let mut tr = Transcript::new(b"bip32-pq-zkp:whir-pcs:v1");
-    tr.absorb_bytes(0x01, journal);
+    absorb_whir_config(tr, cfg);
     tr.absorb_bytes(0x02, &root0[0..cfg.digest_bytes]);
     for &zi in z {
         tr.absorb_fp4(0x03, zi);
@@ -660,6 +733,7 @@ pub fn whir_verify(
     enum ConstraintKind {
         FullPoint(Vec<Fp4>),
         UnivariatePow(Fp4),
+        SparseTerms(Vec<(usize, Fp4)>),
     }
     struct RecordedConstraint {
         start_var: usize,
@@ -671,6 +745,16 @@ pub fn whir_verify(
         coeff: Fp4::ONE,
         kind: ConstraintKind::FullPoint(z.to_vec()),
     }];
+    if let Some((terms, extra_val)) = extra_sparse {
+        tr.absorb_fp4(0x06, extra_val);
+        let gamma_extra = tr.challenge_fp4();
+        constraints.push(RecordedConstraint {
+            start_var: 0,
+            coeff: gamma_extra,
+            kind: ConstraintKind::SparseTerms(terms.to_vec()),
+        });
+        cur_sum += gamma_extra * extra_val;
+    }
 
     // Helper: verify k sumcheck rounds
     let verify_sc = |rd: &mut ProofReader,
@@ -696,7 +780,7 @@ pub fn whir_verify(
     };
 
     // Round 0 sumcheck
-    let mut prev_alphas = verify_sc(&mut rd, &mut tr, &mut cur_sum, &mut all_alphas, cfg.fold_ks[0])?;
+    let mut prev_alphas = verify_sc(&mut rd, tr, &mut cur_sum, &mut all_alphas, cfg.fold_ks[0])?;
     let mut prev_root = *root0;
     let mut prev_dom_log2 = cfg.num_vars + cfg.inv_rate_log2s[0];
     let mut prev_k = cfg.fold_ks[0];
@@ -712,7 +796,7 @@ pub fn whir_verify(
 
         let mut ood_pts = Vec::with_capacity(cfg.ood_samples);
         for _ in 0..cfg.ood_samples {
-            ood_pts.push(tr.challenge_fp4());
+            ood_pts.push(challenge_ood_fp4(tr));
         }
         let ood_vals = rd.read_fp4(cfg.ood_samples)?;
         for &v in &ood_vals {
@@ -797,7 +881,7 @@ pub fn whir_verify(
             g_pow *= gamma;
         }
 
-        prev_alphas = verify_sc(&mut rd, &mut tr, &mut cur_sum, &mut all_alphas, cfg.fold_ks[r])?;
+        prev_alphas = verify_sc(&mut rd, tr, &mut cur_sum, &mut all_alphas, cfg.fold_ks[r])?;
         prev_root = root_r;
         prev_dom_log2 = cur_vars + cfg.inv_rate_log2s[r];
         prev_k = cfg.fold_ks[r];
@@ -899,6 +983,25 @@ pub fn whir_verify(
                 // Remaining `cur_vars` powers `[y_pow, y_pow^2, ...]` -> identical to `eval_univariate(final_coeffs, y_pow)`!
                 let tail_eval = eval_univariate_fp4(&final_coeffs, y_pow);
                 expected_sum += prefix * tail_eval;
+            }
+            ConstraintKind::SparseTerms(terms) => {
+                let lo_mask = (1usize << folded_vars) - 1;
+                let mut acc = Fp4::ZERO;
+                for &(idx, c) in terms {
+                    let lo = idx & lo_mask;
+                    let hi = idx >> folded_vars;
+                    let mut eq_lo = Fp4::ONE;
+                    for b in 0..folded_vars {
+                        let a = all_alphas[b];
+                        if ((lo >> b) & 1) == 1 {
+                            eq_lo *= a;
+                        } else {
+                            eq_lo *= Fp4::ONE - a;
+                        }
+                    }
+                    acc += c * eq_lo * final_coeffs[hi];
+                }
+                expected_sum += con.coeff * acc;
             }
         }
     }

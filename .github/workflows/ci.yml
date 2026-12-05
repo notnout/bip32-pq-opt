@@ -22,12 +22,18 @@ jobs:
         run: cargo build --release --manifest-path rust/Cargo.toml
       - name: Run fast E2E benchmark & adversarial forgery suite
         run: ./rust/target/release/bip32-pq-opt bench
-      - name: CLI Claim v1 & v2 prove/verify + tamper/downgrade tests
+      - name: CLI Claim v1 & v2 prove/verify + ZK unlinkability + tamper/JSON-spoof/downgrade tests
         run: |
           BIN=./rust/target/release/bip32-pq-opt
           $BIN prove --seed 000102030405060708090a0b0c0d0e0f --path "m/86'/0'/0'/0/0" \
             --profile pq100 --out-proof /tmp/v1.bin --out-claim /tmp/v1.json
           $BIN verify --proof /tmp/v1.bin --claim /tmp/v1.json
+
+          # ZK unlinkability: second proof of identical seed must differ in root_w and bytes, and verify!
+          $BIN prove --seed 000102030405060708090a0b0c0d0e0f --path "m/86'/0'/0'/0/0" \
+            --profile pq100 --out-proof /tmp/v1_b.bin --out-claim /tmp/v1_b.json
+          $BIN verify --proof /tmp/v1_b.bin --claim /tmp/v1_b.json
+          python3 -c "a=open('/tmp/v1.bin','rb').read(); b=open('/tmp/v1_b.bin','rb').read(); assert a[:32]!=b[:32] and a!=b"
 
           $BIN prove \
             --seed 5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4 \
@@ -40,15 +46,27 @@ jobs:
           python3 -c "b=bytearray(open('/tmp/v2.bin','rb').read()); b[200]^=1; open('/tmp/v2_bad.bin','wb').write(b)"
           ! $BIN verify --proof /tmp/v2_bad.bin --claim /tmp/v2.json
 
-          python3 -c "
+          python3 -c '
           import json
-          d = json.load(open('/tmp/v2.json'))
-          orig = list(d['whir_queries'])
-          d['whir_queries'] = [1] * len(orig)
-          assert d['whir_queries'] != orig, 'expected non-trivial query downgrade'
-          json.dump(d, open('/tmp/v2_down.json', 'w'), indent=2)
-          "
+          src = open("/tmp/v2.json").read()
+          d = json.loads(src)
+          orig = list(d["whir_queries"])
+          d["whir_queries"] = [1] * len(orig)
+          assert d["whir_queries"] != orig, "expected non-trivial query downgrade"
+          json.dump(d, open("/tmp/v2_down.json", "w"), indent=2)
+
+          # Duplicate key attack must be rejected by RFC-8259 parser
+          open("/tmp/v2_dup.json", "w").write(src.replace("\n}\n", ",\n  \"whir_queries\": [1, 1, 1]\n}\n"))
+
+          # Embedded-key swap attack must be rejected
+          d2 = json.loads(src)
+          d2["security_description"] = "spoof \"taproot_output_key\": \"" + d2["taproot_output_key"] + "\""
+          d2["taproot_output_key"] = "00" * 32
+          json.dump(d2, open("/tmp/v2_spoof.json", "w"), indent=2)
+          '
           ! $BIN verify --proof /tmp/v2.bin --claim /tmp/v2_down.json
+          ! $BIN verify --proof /tmp/v2.bin --claim /tmp/v2_dup.json
+          ! $BIN verify --proof /tmp/v2.bin --claim /tmp/v2_spoof.json
 
   lean4-formal-audit:
     name: Lean 4 Formal Verification & Zero-Sorry Axiom Audit
@@ -70,4 +88,4 @@ jobs:
           fi
           COUNT=$(echo "$OUT" | grep -cE "depends on axioms|does not depend on any axioms")
           echo "PASS: $COUNT theorems verified with standard axioms only!"
-          test "$COUNT" -ge 52
+          test "$COUNT" -ge 60
