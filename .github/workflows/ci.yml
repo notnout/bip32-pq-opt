@@ -1,0 +1,66 @@
+name: Verify Rust Prover, CLI, Z3 SMT & Lean 4 Formal Proofs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-and-z3:
+    name: Rust Prover/Verifier + CLI Round-Trip + Z3 SMT
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Z3 Python bindings
+        run: python3 -m pip install --quiet z3-solver
+      - name: Run Z3 SMT bit-vector soundness gate
+        run: python3 scripts/z3_check.py
+      - name: Build zero-dependency release binary
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - name: Run fast E2E benchmark & adversarial forgery suite
+        run: ./rust/target/release/bip32-pq-opt bench
+      - name: CLI Claim v1 & v2 prove/verify + tamper/downgrade tests
+        run: |
+          BIN=./rust/target/release/bip32-pq-opt
+          $BIN prove --seed 000102030405060708090a0b0c0d0e0f --path "m/86'/0'/0'/0/0" \
+            --profile pq100 --out-proof /tmp/v1.bin --out-claim /tmp/v1.json
+          $BIN verify --proof /tmp/v1.bin --claim /tmp/v1.json
+
+          $BIN prove \
+            --seed 5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4 \
+            --path "m/86'/0'/0'/0/0" --profile pq100 \
+            --sighash deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb \
+            --sighash-type 0 --input-index 0 \
+            --out-proof /tmp/v2.bin --out-claim /tmp/v2.json
+          $BIN verify --proof /tmp/v2.bin --claim /tmp/v2.json
+
+          python3 -c "b=bytearray(open('/tmp/v2.bin','rb').read()); b[200]^=1; open('/tmp/v2_bad.bin','wb').write(b)"
+          ! $BIN verify --proof /tmp/v2_bad.bin --claim /tmp/v2.json
+
+          sed 's/"whir_queries": \[22, 15\]/"whir_queries": [10, 10]/' /tmp/v2.json > /tmp/v2_down.json
+          ! $BIN verify --proof /tmp/v2.bin --claim /tmp/v2_down.json
+
+  lean4-formal-audit:
+    name: Lean 4 Formal Verification & Zero-Sorry Axiom Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan & Lean 4 toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build all Lean 4 proofs & audit axioms
+        run: |
+          lake build
+          OUT=$(lake env lean Bip32PqLean/AxiomCheck.lean 2>&1)
+          echo "$OUT"
+          if echo "$OUT" | grep -qE "sorryAx|ofReduceBool|Lean\.trustCompiler"; then
+            echo "ERROR: non-standard axiom or sorry detected!"
+            exit 1
+          fi
+          COUNT=$(echo "$OUT" | grep -cE "depends on axioms|does not depend on any axioms")
+          echo "PASS: $COUNT theorems verified with standard axioms only!"
+          test "$COUNT" -ge 52

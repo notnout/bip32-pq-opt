@@ -1,0 +1,12 @@
+.lake/
+.cache/
+rust/target/
+benchmarks/
+__pycache__/
+*.pyc
+*.DS_Store
+proof.bin
+claim.json
+spend.bin
+spend_claim.json
+*.proof.bin
