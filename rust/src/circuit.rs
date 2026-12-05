@@ -1,8 +1,4 @@
-//! Dedicated BIP-86 ZK circuit witness verification & exact geometry model
-//! across three candidate PQ hash-based proof architectures:
-//!   1. `CustomAIR_WHIR`   (KoalaBear/M31 small-field AIR + 16-bit LogUp lookups + WHIR PCS)
-//!   2. `GKR_WHIR`         (Layered GKR sumcheck + WHIR over minimal non-deterministic witness!)
-//!   3. `Binius_WHIR`      (Binary-tower GF(2)/GF(2^128) for native bitwise SHA-512/256 + WHIR)
+//! Dedicated BIP-86 ZK circuit witness verification & reference constraint checks.
 
 use crate::bip32::{derive_bip86_circuit_aligned, hex_to_bytes, HARDENED};
 use crate::koala::Fp;
@@ -71,21 +67,6 @@ pub struct CircuitMetrics {
     pub scalar_mod_n_adds: usize,
     pub all_constraints_passed: bool,
     pub witness_us: u128,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ProofArchGeometry {
-    pub name: &'static str,
-    /// Log2 of multilinear polynomial size (number of base-field / binary-field evaluations committed in WHIR).
-    pub log_poly_vars: u32,
-    /// Bytes per base field element in the committed polynomial (or fraction via bits_per_elem).
-    pub base_elem_bits: u32,
-    /// Extension field size in bits (for OOD / sumcheck / folding challenges, e.g., 128b).
-    pub ext_elem_bits: u32,
-    /// Extra non-WHIR proof overhead in bytes (e.g., GKR / AIR sumcheck univariate polynomials + OOD openings).
-    pub iop_overhead_bytes: usize,
-    /// Estimated base prover work scale factor (relative to polynomial size) for fast Pareto trade-off ranking.
-    pub prover_work_factor: f64,
 }
 
 /// Run the full BIP-86 (`m/86'/0'/0'/0/0`) circuit-aligned derivation and explicitly check
@@ -171,60 +152,4 @@ pub fn run_and_verify_bip86_circuit(g_table: &WindowedGTable8) -> CircuitMetrics
         all_constraints_passed: ok,
         witness_us,
     }
-}
-
-/// Exact candidate proof-system geometries derived directly from the measured `CircuitMetrics`
-/// (`22` SHA-512 = 1,760 rounds, `2` SHA-256 = 128 rounds, `135` EC chord adds = `405` F_p muls).
-pub fn candidate_architectures(m: &CircuitMetrics) -> Vec<ProofArchGeometry> {
-    // 1. Custom AIR + LogUp + WHIR (over 31-bit prime KoalaBear / BabyBear, ext = F_p^4 = 124..128b):
-    //    - 1,760 SHA-512 rounds + 128 SHA-256 rounds + 135 EC adds fits cleanly in 2^11 = 2,048 rows!
-    //    - ~128 trace + lookup columns -> 2^11 * 2^7 = 2^18 base-field elements (32-bit packed).
-    let air_cells = (m.sha512_rounds + m.sha256_rounds + (m.ec_chord_adds as u64) * 2)
-        .next_power_of_two()
-        * 128;
-    let air_vars = air_cells.trailing_zeros();
-
-    // 2. GKR + WHIR (Minimal-Witness Commit over 31-bit KoalaBear / M31, ext = 128b):
-    //    - Instead of committing ALL intermediate SHA-512 / SHA-256 / EC cells, GKR layered sumcheck
-    //      verifies deterministic SHA-512/SHA-256 rounds and EC formulas while committing ONLY to:
-    //      * seed (64 B) + path (20 B)
-    //      * 135 EC chord slopes + non-native quotients (~135 * 64 = 8,640 16-bit limbs)
-    //      * 16-bit SHA chunk / range lookup multiplicities + sparse round checkpoints (~16k elements)
-    //    -> Total committed multilinear witness fits comfortably in 2^15 = 32,768 base-field elements!
-    //    - GKR sumcheck overhead: ~20 layers * 15 rounds * 3 ext elems (16 B) ≈ 3.2–4.5 KB.
-    let gkr_vars = 15u32;
-
-    // 3. Binius Binary-Tower + WHIR (over GF(2) / GF(2^128)):
-    //    - Bitwise SHA-512 (64-bit ROTR/XOR/Ch/Maj) is native in GF(2) (1 bit per wire!).
-    //    - 1,760 SHA-512 rounds * ~640 bits + 128 SHA-256 * ~320 bits + 135 EC adds * ~4,096 bits
-    //      ≈ 1.72M bits -> packs into 2^14 = 16,384 128-bit GF(2^128) elements (or 2^21 bits)!
-    //    - Sumcheck overhead over 21 binary variables: ~21 * 3 * 16 B ≈ 1.5–2.8 KB.
-    let binius_vars = 14u32;
-
-    vec![
-        ProofArchGeometry {
-            name: "CustomAIR+LogUp+WHIR (31b)",
-            log_poly_vars: air_vars,
-            base_elem_bits: 32,
-            ext_elem_bits: 128,
-            iop_overhead_bytes: 2_800,
-            prover_work_factor: 1.0,
-        },
-        ProofArchGeometry {
-            name: "GKR+WHIR MinimalWitness (31b)",
-            log_poly_vars: gkr_vars,
-            base_elem_bits: 32,
-            ext_elem_bits: 128,
-            iop_overhead_bytes: 4_200,
-            prover_work_factor: 0.45,
-        },
-        ProofArchGeometry {
-            name: "Binius-Tower+WHIR (GF2^128)",
-            log_poly_vars: binius_vars,
-            base_elem_bits: 128,
-            ext_elem_bits: 128,
-            iop_overhead_bytes: 3_000,
-            prover_work_factor: 0.35,
-        },
-    ]
 }

@@ -178,23 +178,8 @@ pub fn sha256_compress_fast(state: &mut [u32; 8], block: &[u8; 64]) {
     sha256_compress(state, block);
 }
 
-/// 2-to-1 SHA-256 Merkle node compression (64 bytes -> 32 bytes, unpadded fixed-length Davies-Meyer / compression).
-#[inline]
-pub fn sha256_compress_2to1(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    block[0..32].copy_from_slice(left);
-    block[32..64].copy_from_slice(right);
-    let mut st = SHA256_IV;
-    sha256_compress_fast(&mut st, &block);
-    let mut out = [0u8; 32];
-    for i in 0..8 {
-        out[4 * i..4 * i + 4].copy_from_slice(&st[i].to_be_bytes());
-    }
-    out
-}
-
 /// Cross-check hardware SHA-256 bit-for-bit against scalar FIPS 180-4 reference,
-/// then measure REAL 18-core Apple Silicon hardware compression throughput (M compressions/sec)!
+/// then measure REAL hardware compression throughput (M compressions/sec)!
 pub fn verify_and_benchmark_hw_sha256() -> f64 {
     // 1. Bit-exactness check vs scalar reference on multiple blocks
     for seed in 0u8..8 {

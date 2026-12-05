@@ -83,6 +83,17 @@ impl Transcript {
         ])
     }
 
+    /// Squeeze a uniform nonzero `Fp4` challenge element (`∈ F_{p^4} \ {0}`) via unbiased rejection sampling.
+    /// Used for Gruen's `eq`-factored sumcheck weights `tau_i` so `tau_i^{-1}` is always well-defined.
+    pub fn challenge_fp4_nonzero(&mut self) -> Fp4 {
+        loop {
+            let v = self.challenge_fp4();
+            if v != Fp4::ZERO {
+                return v;
+            }
+        }
+    }
+
     /// Squeeze `count` uniform query indices in `0 .. (1 << bits)`.
     pub fn challenge_indices(&mut self, count: usize, bits: u32) -> Vec<usize> {
         let mask = (1u32 << bits) - 1;

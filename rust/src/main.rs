@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 mod bip32;
 mod bip86_full_circuit;
 mod circuit;
@@ -28,7 +26,6 @@ use whir_opt::{optimize_whir_exact_wire, render_lean_cert, Regime, SecurityModel
 const SOTA_SUCCINCT_SEAL_BYTES: f64 = 222_668.0;
 const SOTA_SUCCINCT_PROVE_MS: f64 = 64_300.0;
 const SOTA_COMPOSITE_SEAL_BYTES: f64 = 1_797_880.0;
-const SOTA_COMPOSITE_PROVE_MS: f64 = 49_320.0;
 
 fn load_or_bench_hw_sha256(force_bench: bool) -> (f64, bool) {
     let cache_path = ".cache/hw_sha256_mhps.txt";
@@ -176,10 +173,17 @@ fn main() {
         if table_cached { "cached" } else { "built+saved" },
         table_ms
     );
+    let sha_backend = if cfg!(target_arch = "aarch64") {
+        "LIVE FEAT_SHA256"
+    } else if cfg!(target_arch = "x86_64") {
+        "LIVE SHA-NI/scalar"
+    } else {
+        "LIVE scalar"
+    };
     println!(
-        "  Apple Silicon SHA256: {:.1} M compressions/sec ({}, {:.1} ms)",
+        "  Hardware SHA-256    : {:.1} M compressions/sec ({}, {:.1} ms)",
         hw_mhps,
-        if hw_cached { "cached HW cal" } else { "LIVE 18-core FEAT_SHA256" },
+        if hw_cached { "cached HW cal" } else { sha_backend },
         hw_ms
     );
     println!(

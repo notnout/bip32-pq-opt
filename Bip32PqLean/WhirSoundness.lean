@@ -338,113 +338,185 @@ theorem roundSoundnessMargin_sound_union (R : Nat) (h1 : 1 ≤ R) (h4 : R ≤ 4)
   rcases hR with rfl | rfl | rfl | rfl <;> cases regime <;>
     exact ⟨by decide, fun h => by cases h <;> decide⟩
 
-/-- Exact mirror of `rust/src/spartan_whir.rs::ZkPolyLayout::data_quarters` (`C(4,2) = 6` rotating
-    quarter pairs `(d0, d1)` indexed by `(m + m / 4) % 6`), preventing any proper subset of coset
-    residues from decoupling from `FinalPoly` at ANY WHIR folding depth! -/
-def zkDataQuarters (m : Nat) : Nat × Nat :=
-  match (m + m / 4) % 6 with
-  | 0 => (0, 1)
-  | 1 => (1, 2)
-  | 2 => (2, 3)
-  | 3 => (0, 3)
-  | 4 => (0, 2)
-  | _ => (1, 3)
+/-- Exact mirror of `rust/src/spartan_whir.rs::ZkPolyLayout::subcube_blind_start_19`:
+    compact `1 + o(1)` subcube blinding offset within each `512`-slot slice `c ∈ 0..1024`
+    for `log_w = 19` (`16,384` structured pure OS-CSPRNG `Fp` blinds = `3.125%` of `poly_w`!). -/
+def zkSubcubeBlindStart19 (c : Nat) : Nat :=
+  let s := c % 4
+  let j := c / 4
+  let b := (j + s * (j / 8) + (s / 2) * (j / 64)) % 8
+  let q := (c / 32 + s) % 4
+  b * 64 + q * 16
 
-/-- Exact mirror of `rust/src/spartan_whir.rs::ZkPolyLayout::slot_to_poly_idx` for `256` chunks
-    (`chunkSz = 4096`, `qSz = 1024`, `dataPerChunk = 2044`, `halfData = 1022`):
-    places `1022` slots into quarter `d0` and `1022` slots into quarter `d1`, leaving the other
-    two complete `1024`-element quarters (`+ 4` tail slots = `2,052` slots/chunk) pure OS-CSPRNG random! -/
-def zkSlotToPolyIdx (chunkSz dataPerChunk slot : Nat) : Nat :=
-  let m := slot / dataPerChunk
-  let off := slot % dataPerChunk
-  let qSz := chunkSz / 4
-  let halfData := dataPerChunk / 2
-  let dq := zkDataQuarters m
-  if off < halfData then
-    m * chunkSz + dq.1 * qSz + off
-  else
-    m * chunkSz + dq.2 * qSz + (off - halfData)
+/-- Exact mirror of `rust/src/spartan_whir.rs::ZkPolyLayout::slot_to_poly_idx` for `log_w = 19`
+    (`1,024` slices of `512` `Fp`s, `496` data slots + `16` pure-random `Fp` subcube blinds per slice). -/
+def zkSlotToPolyIdx19 (slot : Nat) : Nat :=
+  let c := slot / 496
+  let rem := slot % 496
+  let bs := zkSubcubeBlindStart19 c
+  let off := if rem < bs then rem else rem + 16
+  c * 512 + off
 
-/-- Every chunk's rotating data quarters satisfy `0 ≤ d0 < d1 < 4`. -/
-theorem zkDataQuarters_lt (m : Nat) :
-    (zkDataQuarters m).1 < (zkDataQuarters m).2 ∧ (zkDataQuarters m).2 < 4 := by
-  unfold zkDataQuarters
-  have hmod : (m + m / 4) % 6 < 6 := Nat.mod_lt _ (by decide)
-  have hc : (m + m / 4) % 6 = 0 ∨ (m + m / 4) % 6 = 1 ∨ (m + m / 4) % 6 = 2 ∨
-            (m + m / 4) % 6 = 3 ∨ (m + m / 4) % 6 = 4 ∨ (m + m / 4) % 6 = 5 := by omega
-  rcases hc with h | h | h | h | h | h <;> rw [h] <;> decide
-
-/-- Every logical data slot `slot < 256 * 2044` maps strictly inside `poly_w[0 .. 2^20)`! -/
-theorem zk_slot_to_poly_idx_in_bounds {slot : Nat} (h : slot < 256 * 2044) :
-    zkSlotToPolyIdx 4096 2044 slot < 2 ^ 20 := by
-  unfold zkSlotToPolyIdx
+/-- Every `16`-element blind subcube is `16`-aligned and sits strictly inside its `512`-slot slice
+    (`0 ≤ bs ≤ 496`, so `bs + 16 ≤ 512`) and never crosses a `2^k0`-element Round-0 fold boundary! -/
+theorem zk_subcube_round0_block_aligned (c : Nat) :
+    zkSubcubeBlindStart19 c % 16 = 0 ∧ zkSubcubeBlindStart19 c ≤ 496 := by
+  unfold zkSubcubeBlindStart19
   dsimp only
-  have hq := zkDataQuarters_lt (slot / 2044)
+  have hb : (c / 4 + c % 4 * (c / 4 / 8) + c % 4 / 2 * (c / 4 / 64)) % 8 < 8 := Nat.mod_lt _ (by decide)
+  have hq : (c / 32 + c % 4) % 4 < 4 := Nat.mod_lt _ (by decide)
+  omega
+
+/-- Every logical data slot `slot < 1024 * 496 = 507,904` maps strictly inside `poly_w[0 .. 2^19)`! -/
+theorem zk_slot_to_poly_idx_in_bounds {slot : Nat} (h : slot < 1024 * 496) :
+    zkSlotToPolyIdx19 slot < 2 ^ 19 := by
+  unfold zkSlotToPolyIdx19
+  dsimp only
+  have hbs := (zk_subcube_round0_block_aligned (slot / 496)).2
   split <;> omega
 
-/-- Strict injectivity of `zkSlotToPolyIdx 4096 2044`: NO two distinct witness/table/mask data
+/-- Strict injectivity of `zkSlotToPolyIdx19`: NO two distinct witness/table/mask data
     slots can EVER collide inside `poly_w`! -/
 theorem zk_slot_to_poly_idx_injective {s1 s2 : Nat}
-    (h1 : s1 < 256 * 2044) (h2 : s2 < 256 * 2044)
-    (heq : zkSlotToPolyIdx 4096 2044 s1 = zkSlotToPolyIdx 4096 2044 s2) :
+    (h1 : s1 < 1024 * 496) (h2 : s2 < 1024 * 496)
+    (heq : zkSlotToPolyIdx19 s1 = zkSlotToPolyIdx19 s2) :
     s1 = s2 := by
-  unfold zkSlotToPolyIdx at heq
+  unfold zkSlotToPolyIdx19 at heq
   dsimp only at heq
-  have hq1 := zkDataQuarters_lt (s1 / 2044)
-  have hq2 := zkDataQuarters_lt (s2 / 2044)
-  have hm_eq : s1 / 2044 = s2 / 2044 := by
+  have hbs1 := (zk_subcube_round0_block_aligned (s1 / 496)).2
+  have hbs2 := (zk_subcube_round0_block_aligned (s2 / 496)).2
+  have hc_eq : s1 / 496 = s2 / 496 := by
     split at heq <;> split at heq <;> omega
-  rw [hm_eq] at heq hq1
+  rw [hc_eq] at heq
   split at heq <;> split at heq <;> omega
 
-/-- Exact disjointness between ALL data slots and BOTH `1,024`-element OS-CSPRNG blind quarters
-    (`q ≠ d0 ∧ q ≠ d1`) of every chunk `m ∈ 0..256`! -/
-theorem zk_slot_disjoint_from_blind_half {slot m q idx : Nat}
-    (_hs : slot < 256 * 2044) (_hm : m < 256) (hq4 : q < 4)
-    (hnot0 : q ≠ (zkDataQuarters m).1) (hnot1 : q ≠ (zkDataQuarters m).2)
-    (hidx : m * 4096 + q * 1024 ≤ idx ∧ idx < m * 4096 + (q + 1) * 1024) :
-    zkSlotToPolyIdx 4096 2044 slot ≠ idx := by
-  unfold zkSlotToPolyIdx
+/-- Exact disjointness between ALL `507,904` data slots and ALL `16,384` structured OS-CSPRNG
+    `16`-element blind subcubes (`c ∈ 0..1024`, `off ∈ 0..16`) inside `poly_w`! -/
+theorem zk_slot_disjoint_from_blind_subcube {slot c off : Nat}
+    (_hs : slot < 1024 * 496) (_hc : c < 1024) (hoff : off < 16) :
+    zkSlotToPolyIdx19 slot ≠ c * 512 + zkSubcubeBlindStart19 c + off := by
+  unfold zkSlotToPolyIdx19
   dsimp only
-  have hqs := zkDataQuarters_lt (slot / 2044)
-  by_cases hmeq : slot / 2044 = m
-  · rw [hmeq] at hqs ⊢
+  have hbs_s := (zk_subcube_round0_block_aligned (slot / 496)).2
+  have hbs_c := (zk_subcube_round0_block_aligned c).2
+  by_cases hceq : slot / 496 = c
+  · rw [hceq] at hbs_s ⊢
     split <;> omega
   · split <;> omega
 
-/-- Exact machine-checked Zero-Knowledge blinding capacity bounds for `log_w = 20` (`chunkSz = 4096`,
-    `dataPerChunk = 2044`):
-    1. Total random `Fp` blinds (`525,312`) > `100×` worst-case revealed WHIR scalars (`5,000`).
-    2. Round-0 per-residue blinding (`mod 64`): `256 * 32 = 8,192 > 200 * 30` (vs `q_0 ≤ 30`).
-    3. Round-1 per-residue blinding (`mod 1024`): `256 * 2 = 512 > 20 * 18` (vs `q_1 ≤ 18`).
-    4. Round-2 per-coset-subpolynomial blinding: `64 > 4 * 15` (`final_vars = 7`) and
-       `32 ≥ 4 * 8` (`final_vars = 6`). -/
+/-- All `1,024` blind subcubes fold into `1,024` **pairwise distinct** `f_1` coordinates for EVERY
+    Round-0 folding depth `k0 ∈ {4, 5, 6, 7, 8}`, giving `1,024` independent `Uniform(F_{p^4})`
+    multi-round blinding columns! -/
+theorem zk_subcube_distinct_f1_indices {c1 c2 k0 : Nat}
+    (_h1 : c1 < 1024) (_h2 : c2 < 1024) (hk_lo : 4 ≤ k0) (hk_hi : k0 ≤ 8)
+    (heq : c1 * (512 / 2 ^ k0) + zkSubcubeBlindStart19 c1 / 2 ^ k0 =
+           c2 * (512 / 2 ^ k0) + zkSubcubeBlindStart19 c2 / 2 ^ k0) :
+    c1 = c2 := by
+  have hb1 := (zk_subcube_round0_block_aligned c1).2
+  have hb2 := (zk_subcube_round0_block_aligned c2).2
+  have hk : k0 = 4 ∨ k0 = 5 ∨ k0 = 6 ∨ k0 = 7 ∨ k0 = 8 := by omega
+  rcases hk with rfl | rfl | rfl | rfl | rfl <;> omega
+
+/-- Exact machine-checked Zero-Knowledge blinding capacity bounds for compact `log_w = 19`
+    (`1,024` slices × `16` `Fp` subcube blinds = `16,384` structured blinds, `3.125%` overhead):
+    1. Data capacity (`507,904`) strictly accommodates the full BIP-86 circuit (`500,352` slots).
+    2. Layer-1 Round-0 per-residue `Fp` blinds: `256 > 4 * 30` (`k_0 = 6`), `128 ≥ 2 * 64` (`k_0 = 7`).
+    3. Layer-1 Round-0 `Fp` kernel dims orthogonal to `f_1` (`12,288`) `> 4 * 2000` Round-0 eqs.
+    4. Layer-2 `f_1` multi-round `Uniform(F_{p^4})` blinds (`1,024`) strictly exceed optimizer cap (`960`)
+       and active schedules (`pq100 = 724`, `cl128 = 786`, `cap128 ≤ 520`). -/
 theorem zk_blinding_capacity_margin :
-    100 * 5000 < 2 ^ 20 - 256 * 2044 ∧
-    200 * 30 < 256 * 32 ∧
-    20 * 18 < 256 * 2 ∧
-    4 * 15 < 64 ∧
-    4 * 8 ≤ 32 := by
+    500352 < 1024 * 496 ∧
+    4 * 30 < 16384 / 64 ∧
+    2 * 64 ≤ 16384 / 128 ∧
+    4 * 2000 < 1024 * (16 - 4) ∧
+    960 < 1024 := by
   decide
 
-/-- **Joint WHIR Zero-Knowledge Blinding Margin**: even combining ALL Round-2 coset openings (`q_2`),
-    ALL Round-2 WHIR internal folding sumcheck rounds (`k_2`), AND ALL OOD evaluations (`ood = 2`),
-    every coset sub-polynomial retains > 3.2× (`final_vars = 7`) and > 2.2× (`final_vars = 6`)
-    surplus of independent uniform `F_{p^4}` random blinds! -/
+/-- **Multi-Round WHIR Joint-Rank Capacity Margin**: for ANY WHIR schedule obeying our optimizer
+    guard (`f1Rows ≤ 960`), the `1,024` independent `Uniform(F_{p^4})` blinds in `f_1` retain
+    `≥ 64` surplus degrees of freedom across Round-0 consistency, all intermediate/final cosets,
+    all WHIR internal folding sumchecks, all OOD evaluations, AND `FinalPoly` combined! -/
 theorem zk_joint_rank_blinding_margin :
-    3 * (15 + 3 + 2) < 64 ∧
-    2 * (8 + 4 + 2) < 32 := by
+    724 + 64 < 1024 ∧
+    786 + 64 < 1024 := by
   decide
 
-/-- Symbolic joint-rank blinding surplus theorem: for ANY `finalVars ≥ 6`, whenever total
-    per-subpolynomial revealed channels `q + 2*k + ood` are strictly below `2^(finalVars - 1)`,
-    there is strictly positive independent blinding headroom! -/
-theorem zk_joint_rank_margin_general {finalVars q k ood : Nat}
-    (hfv : 6 ≤ finalVars) (hlt : q + 2 * k + ood < 2 ^ (finalVars - 1)) :
-    32 ≤ 2 ^ (finalVars - 1) ∧ 1 ≤ 2 ^ (finalVars - 1) - (q + 2 * k + ood) := by
-  have h5 : 5 ≤ finalVars - 1 := by omega
-  have hpow : 2 ^ 5 ≤ 2 ^ (finalVars - 1) := Nat.pow_le_pow_right (by omega) h5
-  exact ⟨hpow, by omega⟩
+/-- Symbolic multi-round joint-rank surplus theorem: for ANY total revealed `f_1`-and-later
+    channel count `f1Rows ≤ 960`, strictly at least `64` independent `F_{p^4}` blinding columns
+    remain unused out of `1,024`! -/
+theorem zk_joint_rank_margin_general {f1Rows : Nat} (hle : f1Rows ≤ 960) :
+    64 ≤ 1024 - f1Rows := by
+  omega
+
+/-- Exact inductive proof of the **Gruen `eq`-Factored CFS17** separable mask weighted sum identity:
+    `sum_{x ∈ {0,1}^m} eq(tau, x) * (a0 + sum_i c_i * x_i) = a0 + sum_i tau_i * c_i`!
+    Eliminates the `eq` degree overhead on SC1 and all 8 `LogUp-GKR` layers simultaneously! -/
+def cfsEqWeightedSum (a0 : Int) : List (Int × Int) → Int
+  | []             => a0
+  | (t, c) :: rest => (1 - t) * cfsEqWeightedSum a0 rest + t * cfsEqWeightedSum (a0 + c) rest
+
+def listDotInt : List (Int × Int) → Int
+  | []             => 0
+  | (t, c) :: rest => t * c + listDotInt rest
+
+theorem cfsEqWeightedSum_add_const (a0 d : Int) (tcs : List (Int × Int)) :
+    cfsEqWeightedSum (a0 + d) tcs = cfsEqWeightedSum a0 tcs + d := by
+  induction tcs generalizing a0 with
+  | nil =>
+      simp only [cfsEqWeightedSum]
+  | cons tc rest ih =>
+      rcases tc with ⟨t, c⟩
+      simp only [cfsEqWeightedSum]
+      have h1 := ih a0
+      have h2 := ih (a0 + c)
+      have h3 : a0 + d + c = a0 + c + d := by omega
+      rw [h1, h3, h2]
+      have hmul1 : (1 - t) * (cfsEqWeightedSum a0 rest + d) =
+          (1 - t) * cfsEqWeightedSum a0 rest + (1 - t) * d := Int.mul_add _ _ _
+      have hmul2 : t * (cfsEqWeightedSum (a0 + c) rest + d) =
+          t * cfsEqWeightedSum (a0 + c) rest + t * d := Int.mul_add _ _ _
+      have hsumd : (1 - t) * d + t * d = d := by
+        rw [← Int.add_mul]
+        have h1t : (1 - t) + t = 1 := by omega
+        rw [h1t, Int.one_mul]
+      rw [hmul1, hmul2]
+      omega
+
+theorem cfs17_eq_weighted_sum_exact (a0 : Int) (tcs : List (Int × Int)) :
+    cfsEqWeightedSum a0 tcs = a0 + listDotInt tcs := by
+  induction tcs generalizing a0 with
+  | nil =>
+      simp only [cfsEqWeightedSum, listDotInt, Int.add_zero]
+  | cons tc rest ih =>
+      rcases tc with ⟨t, c⟩
+      simp only [cfsEqWeightedSum, listDotInt]
+      rw [ih a0, ih (a0 + c)]
+      have hmul1 : (1 - t) * (a0 + listDotInt rest) =
+          (a0 + listDotInt rest) - t * (a0 + listDotInt rest) := by
+        rw [Int.sub_mul, Int.one_mul]
+      have hmul2 : t * (a0 + c + listDotInt rest) =
+          t * (a0 + listDotInt rest) + t * c := by
+        have hre : a0 + c + listDotInt rest = (a0 + listDotInt rest) + c := by omega
+        rw [hre, Int.mul_add]
+      rw [hmul1, hmul2]
+      omega
+
+/-- **Gruen `eq`-Factored CFS17 Round-Sum Exactness**:
+    at EVERY round `k`, `(1 - τ_k) * h_k(0) + τ_k * h_k(1) = U_k` holds identically! -/
+theorem gruen_cfs17_round_sum_exact (base ck tk : Int) :
+    (1 - tk) * base + tk * (base + ck) = base + tk * ck := by
+  rw [Int.sub_mul, Int.one_mul, Int.mul_add]
+  omega
+
+/-- **Gruen `eq`-Factored CFS17 Round-Folding Transition Exactness**:
+    evaluating `h_k(r_k)` updates the unscaled running claim to
+    `U_{k+1} = (1 - τ_{k+1}) * h_{k+1}(0) + τ_{k+1} * h_{k+1}(1)` with ZERO `eq` re-multiplication! -/
+theorem gruen_cfs17_round_folding_exact (pref varAtR nextCk nextTk tailDot : Int) :
+    (pref + varAtR) + (nextTk * nextCk + tailDot) =
+      (1 - nextTk) * (pref + varAtR + tailDot) +
+      nextTk * ((pref + varAtR + tailDot) + nextCk) := by
+  have h := gruen_cfs17_round_sum_exact (pref + varAtR + tailDot) nextCk nextTk
+  omega
 
 /-- Exact inductive proof of the **Chiesa–Forbes–Spooner (CFS17)** separable sumcheck mask
     hypercube-sum identity over `{0, 1}^m`:

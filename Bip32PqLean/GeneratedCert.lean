@@ -9,7 +9,7 @@ namespace Bip32PqLean.GeneratedCert
 
 open Bip32PqLean.WhirSoundness
 
-/-- `frontierPq100Johnson` | GKR+WHIR (31b KoalaBear) | 22678 B exp / 25147 B worst | ~521.4 ms est prover -/
+/-- `frontierPq100Johnson` | GKR+WHIR (31b KoalaBear) | 22678 B exp / 25147 B worst | ~576.4 ms est prover -/
 def frontierPq100Johnson : List WhirRoundSpec :=
   [ { invRate := 2 ^ 8, queries := 22, powBits := 28, targetBits := 102 }
   , { invRate := 2 ^ 12, queries := 15, powBits := 24, targetBits := 102 }
@@ -22,7 +22,7 @@ theorem frontierPq100Johnson_sound :
   refine scheduleSound_cons (by decide) ?_
   exact scheduleSound_nil _ _
 
-/-- `frontierCl128Johnson` | GKR+WHIR (31b KoalaBear) | 26091 B exp / 29019 B worst | ~266.3 ms est prover -/
+/-- `frontierCl128Johnson` | GKR+WHIR (31b KoalaBear) | 26091 B exp / 29019 B worst | ~292.4 ms est prover -/
 def frontierCl128Johnson : List WhirRoundSpec :=
   [ { invRate := 2 ^ 8, queries := 26, powBits := 26, targetBits := 130 }
   , { invRate := 2 ^ 11, queries := 19, powBits := 26, targetBits := 130 }
@@ -35,7 +35,7 @@ theorem frontierCl128Johnson_sound :
   refine scheduleSound_cons (by decide) ?_
   exact scheduleSound_nil _ _
 
-/-- `frontierCl128Capacity` | GKR+WHIR (31b KoalaBear) | 12375 B exp / 13342 B worst | ~202.3 ms est prover -/
+/-- `frontierCl128Capacity` | GKR+WHIR (31b KoalaBear) | 12375 B exp / 13342 B worst | ~215.9 ms est prover -/
 def frontierCl128Capacity : List WhirRoundSpec :=
   [ { invRate := 2 ^ 8, queries := 13, powBits := 25, targetBits := 129 }
   , { invRate := 2 ^ 13, queries := 8, powBits := 25, targetBits := 129 }
@@ -48,11 +48,10 @@ theorem frontierCl128Capacity_sound :
   refine scheduleSound_cons (by decide) ?_
   exact scheduleSound_nil _ _
 
-/-- `e2eBip86Pq100Johnson` | GKR+WHIR (31b KoalaBear) | 42304 B exp / 46009 B worst | ~2370.6 ms est prover -/
+/-- `e2eBip86Pq100Johnson` | GKR+WHIR (31b KoalaBear) | 35165 B exp / 37532 B worst | ~2318.4 ms est prover -/
 def e2eBip86Pq100Johnson : List WhirRoundSpec :=
-  [ { invRate := 2 ^ 7, queries := 26, powBits := 26, targetBits := 103 }
-  , { invRate := 2 ^ 12, queries := 15, powBits := 26, targetBits := 103 }
-  , { invRate := 2 ^ 14, queries := 13, powBits := 24, targetBits := 103 }
+  [ { invRate := 2 ^ 8, queries := 22, powBits := 28, targetBits := 102 }
+  , { invRate := 2 ^ 13, queries := 14, powBits := 22, targetBits := 102 }
   ]
 
 theorem e2eBip86Pq100Johnson_sound :
@@ -60,14 +59,12 @@ theorem e2eBip86Pq100Johnson_sound :
   unfold e2eBip86Pq100Johnson
   refine scheduleSound_cons (by decide) ?_
   refine scheduleSound_cons (by decide) ?_
-  refine scheduleSound_cons (by decide) ?_
   exact scheduleSound_nil _ _
 
-/-- `e2eBip86Cl128Johnson` | GKR+WHIR (31b KoalaBear) | 48513 B exp / 52825 B worst | ~2444.2 ms est prover -/
+/-- `e2eBip86Cl128Johnson` | GKR+WHIR (31b KoalaBear) | 39896 B exp / 42588 B worst | ~2089.8 ms est prover -/
 def e2eBip86Cl128Johnson : List WhirRoundSpec :=
-  [ { invRate := 2 ^ 7, queries := 30, powBits := 26, targetBits := 131 }
-  , { invRate := 2 ^ 12, queries := 18, powBits := 26, targetBits := 131 }
-  , { invRate := 2 ^ 14, queries := 15, powBits := 26, targetBits := 131 }
+  [ { invRate := 2 ^ 8, queries := 26, powBits := 26, targetBits := 130 }
+  , { invRate := 2 ^ 13, queries := 16, powBits := 26, targetBits := 130 }
   ]
 
 theorem e2eBip86Cl128Johnson_sound :
@@ -75,14 +72,13 @@ theorem e2eBip86Cl128Johnson_sound :
   unfold e2eBip86Cl128Johnson
   refine scheduleSound_cons (by decide) ?_
   refine scheduleSound_cons (by decide) ?_
-  refine scheduleSound_cons (by decide) ?_
   exact scheduleSound_nil _ _
 
-/-- `e2eBip86Cl128Capacity` | GKR+WHIR (31b KoalaBear) | 22171 B exp / 23668 B worst | ~2293.6 ms est prover -/
+/-- `e2eBip86Cl128Capacity` | GKR+WHIR (31b KoalaBear) | 19604 B exp / 20969 B worst | ~1747.3 ms est prover -/
 def e2eBip86Cl128Capacity : List WhirRoundSpec :=
-  [ { invRate := 2 ^ 7, queries := 15, powBits := 26, targetBits := 130 }
-  , { invRate := 2 ^ 12, queries := 9, powBits := 26, targetBits := 130 }
-  , { invRate := 2 ^ 13, queries := 8, powBits := 26, targetBits := 130 }
+  [ { invRate := 2 ^ 8, queries := 13, powBits := 26, targetBits := 130 }
+  , { invRate := 2 ^ 12, queries := 9, powBits := 25, targetBits := 130 }
+  , { invRate := 2 ^ 15, queries := 7, powBits := 25, targetBits := 130 }
   ]
 
 theorem e2eBip86Cl128Capacity_sound :

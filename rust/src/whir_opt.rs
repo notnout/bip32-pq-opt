@@ -30,10 +30,7 @@ pub struct WhirRound {
     pub fold_k: u32,
     pub queries: u32,
     pub pow_bits: u32,
-    pub leaf_bytes: usize,
     pub merkle_height: u32,
-    pub octopus_nodes_worst: usize,
-    pub octopus_nodes_expected: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -50,10 +47,6 @@ pub struct WhirCandidate {
     pub final_poly_bytes: usize,
     pub total_bytes_worst: usize,
     pub total_bytes_expected: usize,
-    pub total_merkle_bytes_expected: usize,
-    pub total_leaf_bytes: usize,
-    pub meta_bytes: usize,
-    pub verifier_hashes: usize,
     pub est_prover_ms: f64,
 }
 
@@ -165,8 +158,6 @@ fn packed_fp4_bytes(count: usize) -> usize {
 }
 
 /// Evaluate one exact WHIR wire schedule matching `whir_pcs.rs` byte-for-byte!
-/// When `batch2_delta = Some(delta)`, evaluates exact Batched 2-Polynomial WHIR wire size
-/// (Round 0 opens BOTH `tree_a` (2^{k0} leaves) and `tree_b` (2^{k0-delta} leaves); Round 1+ is shared 1x!).
 fn evaluate_exact_wire(
     num_vars: u32,
     regime: Regime,
@@ -179,20 +170,14 @@ fn evaluate_exact_wire(
     pow_bits: &[u32],
     hw_sha256_mhps: f64,
     max_prover_ms: f64,
-    batch2_delta: Option<u32>,
 ) -> Option<WhirCandidate> {
     let n_rounds = fold_ks.len();
-    if let Some(delta) = batch2_delta {
-        if fold_ks[0] <= delta {
-            return None; // need k_b = k0 - delta >= 1!
-        }
-    }
     let total_folded: u32 = fold_ks.iter().sum();
     if total_folded >= num_vars {
         return None;
     }
     let final_vars = num_vars - total_folded;
-    let min_final_vars = if num_vars >= 18 { 6 } else { 3 };
+    let min_final_vars = if num_vars >= 18 { 5 } else { 3 };
     if final_vars < min_final_vars || final_vars > 8 {
         return None;
     }
@@ -202,8 +187,7 @@ fn evaluate_exact_wire(
     let mut total_merkle_worst = 0usize;
     let mut total_merkle_exp = 0.0f64;
     let mut total_leaf_bytes = 0usize;
-    let mut meta_bytes = if batch2_delta.is_some() { packed_fp4_bytes(2) } else { 0 };
-    let mut verifier_hashes = 0usize;
+    let mut meta_bytes = 0usize;
     let mut prover_hash_ops = 0.0f64;
     let mut pow_hash_ops = 0.0f64;
     let mut ntt_ops = 0.0f64;
@@ -231,17 +215,12 @@ fn evaluate_exact_wire(
 
         let coset_sz = 1usize << k;
         let leaf_bytes = if r == 0 {
-            let b_extra = match batch2_delta {
-                Some(delta) => packed_fp_bytes((queries as usize) * (1usize << (k - delta))),
-                None => 0,
-            };
-            packed_fp_bytes((queries as usize) * coset_sz) + b_extra
+            packed_fp_bytes((queries as usize) * coset_sz)
         } else {
             packed_fp4_bytes((queries as usize) * coset_sz)
         };
         let oct_worst = octopus_worst_case(merkle_height, queries);
         let oct_exp = octopus_expected(merkle_height, queries);
-        let tree_mult = if r == 0 && batch2_delta.is_some() { 2 } else { 1 };
 
         // Sumcheck bytes for this round: k pairs (g0, g2) = 2*k Fp4 elems
         meta_bytes += packed_fp4_bytes((k as usize) * 2);
@@ -249,13 +228,12 @@ fn evaluate_exact_wire(
         if r >= 1 {
             meta_bytes += digest_bytes + packed_fp4_bytes(ood_samples);
         }
-        // PoW nonce (8B) + sibling len prefix (4B * tree_mult)
-        meta_bytes += 8 + 4 * tree_mult;
+        // PoW nonce (8B) + sibling len prefix (4B)
+        meta_bytes += 12;
 
-        total_merkle_worst += tree_mult * oct_worst * digest_bytes;
-        total_merkle_exp += (tree_mult as f64) * oct_exp * (digest_bytes as f64);
+        total_merkle_worst += oct_worst * digest_bytes;
+        total_merkle_exp += oct_exp * (digest_bytes as f64);
         total_leaf_bytes += leaf_bytes;
-        verifier_hashes += tree_mult * (oct_worst + (queries as usize));
 
         let single_leaf_bytes = if r == 0 {
             packed_fp_bytes(coset_sz)
@@ -264,21 +242,9 @@ fn evaluate_exact_wire(
         };
         let num_leaves = (1u64 << merkle_height) as f64;
         prover_hash_ops += num_leaves * (1.0 + ((single_leaf_bytes + 64) / 64) as f64);
-        if r == 0 {
-            if let Some(delta) = batch2_delta {
-                let b_leaf = packed_fp_bytes(1usize << (k - delta));
-                prover_hash_ops += num_leaves * (1.0 + ((b_leaf + 64) / 64) as f64);
-            }
-        }
         pow_hash_ops += 2.0f64.powi(pow_bits[r] as i32);
         let dom_sz = (1u64 << domain_log2) as f64;
         ntt_ops += dom_sz * (domain_log2 as f64) * if r == 0 { 1.0 } else { 4.0 };
-        if r == 0 {
-            if let Some(delta) = batch2_delta {
-                let dom_b = (1u64 << (domain_log2 - delta)) as f64;
-                ntt_ops += dom_b * ((domain_log2 - delta) as f64);
-            }
-        }
 
         rounds.push(WhirRound {
             domain_log2,
@@ -287,13 +253,39 @@ fn evaluate_exact_wire(
             fold_k: k,
             queries,
             pow_bits: pow_bits[r],
-            leaf_bytes,
             merkle_height,
-            octopus_nodes_worst: oct_worst,
-            octopus_nodes_expected: oct_exp,
         });
 
         cur_vars -= k;
+    }
+
+    // Compact 1+o(1) HVZK-WHIR multi-round joint-rank capacity guard (`log_w >= 18`, 1,024 subcubes):
+    //   1. `fold_ks[0] ∈ 4..=8` so each 16-Fp subcube stays inside one Round-0 fold block -> 1,024 blind `f_1` coords.
+    //   2. `queries[0] <= 64` so Round-0 Fp Vandermonde margin `>= 2x` holds even at `k_0 = 7` (`128` blinds/residue).
+    //   3. Total `f_1`-and-later revealed Fp4 rows `<= 960` (leaving `>= 64` margin below `1,024` blinded `f_1` coords).
+    //   4. Final-round revealed Fp4 rows `<= 7/8 * min(n_last, 1024)` so `f_last` stays strictly surjective.
+    if num_vars >= 18 {
+        if fold_ks[0] < 4 || fold_ks[0] > 8 || rounds[0].queries > 64 {
+            return None;
+        }
+        let mut f1_rows = rounds[0].queries as usize;
+        for r in 1..n_rounds {
+            let k_r = rounds[r].fold_k as usize;
+            let q_r = rounds[r].queries as usize;
+            f1_rows += q_r * ((1usize << k_r) - 1) + 2 * k_r + ood_samples;
+        }
+        f1_rows += 1usize << final_vars;
+        if f1_rows > 960 {
+            return None;
+        }
+        let k_last = rounds[n_rounds - 1].fold_k as usize;
+        let q_last = rounds[n_rounds - 1].queries as usize;
+        let n_last = 1usize << (final_vars as usize + k_last);
+        let flast_rows = (1usize << final_vars) + q_last * ((1usize << k_last) - 1) + 2 * k_last + ood_samples;
+        let flast_blinds = n_last.min(1024);
+        if flast_rows * 8 > flast_blinds * 7 {
+            return None;
+        }
     }
 
     let final_poly_bytes = packed_fp4_bytes(1usize << final_vars);
@@ -325,16 +317,12 @@ fn evaluate_exact_wire(
         final_poly_bytes,
         total_bytes_worst,
         total_bytes_expected,
-        total_merkle_bytes_expected: total_merkle_exp.ceil() as usize,
-        total_leaf_bytes,
-        meta_bytes,
-        verifier_hashes,
         est_prover_ms,
     })
 }
 
-/// Multi-core parallel sweep across `R ∈ {2, 3}` WHIR rounds, `k ∈ {2..7}`, `r ∈ {3..12}`,
-/// and **asymmetric per-round PoW grinding** (`pow ∈ {18, 20, 22, 24, 26, 28}`)!
+/// Multi-core parallel sweep across `R ∈ {2, 3}` WHIR rounds, `k ∈ {2..8}`, `r ∈ {2..15}`,
+/// and **asymmetric per-round PoW grinding** (`pow ∈ {20..29}`)!
 /// Minimizes **expected REAL serialized proof bytes** under `est_prover_ms <= max_prover_ms`!
 pub fn optimize_whir_exact_wire(
     num_vars: u32,
@@ -344,37 +332,6 @@ pub fn optimize_whir_exact_wire(
     digest_bytes: usize,
     hw_sha256_mhps: f64,
     max_prover_ms: f64,
-) -> (WhirCandidate, usize) {
-    optimize_whir_internal(
-        num_vars, regime, model, target_bits, digest_bytes, hw_sha256_mhps, max_prover_ms, None,
-    )
-}
-
-/// 18-core exact-wire optimizer for **Batched 2-Polynomial WHIR** (`poly_a` of `2^num_vars` + `poly_b` of `2^(num_vars - delta)`)!
-pub fn optimize_whir_batch2_exact_wire(
-    num_vars: u32,
-    delta: u32,
-    regime: Regime,
-    model: SecurityModel,
-    target_bits: u32,
-    digest_bytes: usize,
-    hw_sha256_mhps: f64,
-    max_prover_ms: f64,
-) -> (WhirCandidate, usize) {
-    optimize_whir_internal(
-        num_vars, regime, model, target_bits, digest_bytes, hw_sha256_mhps, max_prover_ms, Some(delta),
-    )
-}
-
-fn optimize_whir_internal(
-    num_vars: u32,
-    regime: Regime,
-    model: SecurityModel,
-    target_bits: u32,
-    digest_bytes: usize,
-    hw_sha256_mhps: f64,
-    max_prover_ms: f64,
-    batch2_delta: Option<u32>,
 ) -> (WhirCandidate, usize) {
     // Build compact list of (fold_ks, inv_rate_log2s) structural skeletons
     let mut skeletons: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
@@ -430,7 +387,7 @@ fn optimize_whir_internal(
                                 local_cnt += 1;
                                 if let Some(c) = evaluate_exact_wire(
                                     num_vars, regime, model, target_bits, digest_bytes, 2,
-                                    ks, rs, &[p0, p1], hw_sha256_mhps, max_prover_ms, batch2_delta,
+                                    ks, rs, &[p0, p1], hw_sha256_mhps, max_prover_ms,
                                 ) {
                                     let better = match &local_best {
                                         None => true,
@@ -449,7 +406,7 @@ fn optimize_whir_internal(
                                     local_cnt += 1;
                                     if let Some(c) = evaluate_exact_wire(
                                         num_vars, regime, model, target_bits, digest_bytes, 2,
-                                        ks, rs, &[p0, p1, p2], hw_sha256_mhps, max_prover_ms, batch2_delta,
+                                        ks, rs, &[p0, p1, p2], hw_sha256_mhps, max_prover_ms,
                                     ) {
                                         let better = match &local_best {
                                             None => true,
@@ -490,7 +447,7 @@ fn optimize_whir_internal(
             let pows = vec![p; ks.len()];
             if let Some(c) = evaluate_exact_wire(
                 num_vars, regime, model, target_bits, digest_bytes, 2,
-                ks, rs, &pows, hw_sha256_mhps, f64::INFINITY, batch2_delta,
+                ks, rs, &pows, hw_sha256_mhps, f64::INFINITY,
             ) {
                 let better = match &fallback_best {
                     None => true,

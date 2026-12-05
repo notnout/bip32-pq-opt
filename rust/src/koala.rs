@@ -30,11 +30,6 @@ impl Fp {
     }
 
     #[inline]
-    pub const fn from_u64(v: u64) -> Self {
-        Fp((v % (KOALA_P as u64)) as u32)
-    }
-
-    #[inline]
     pub fn pow(self, mut exp: u64) -> Self {
         let mut res = Fp::ONE;
         let mut base = self;
@@ -154,19 +149,6 @@ impl Fp4 {
     #[inline]
     pub fn sq(self) -> Self {
         self * self
-    }
-
-    pub fn pow(self, mut exp: u64) -> Self {
-        let mut res = Fp4::ONE;
-        let mut base = self;
-        while exp > 0 {
-            if exp & 1 == 1 {
-                res *= base;
-            }
-            base *= base;
-            exp >>= 1;
-        }
-        res
     }
 
     /// Exact tower-norm inverse in `F_p[X]/(X^4 - 3)` using only 1 base-field inversion!
@@ -663,28 +645,6 @@ pub fn ntt_dif_fp_coset_into(coeffs: &[Fp], coset_c: usize, buf: &mut [Fp], tw_m
     ntt_dif_fp_bitrev_with_twiddles(buf, tw_mont);
 }
 
-/// Multi-Coset KoalaBear Bit-Reversed NTT over `Fp` (kept for compatibility & unit cross-checks).
-pub fn ntt_dif_fp_multicoset(coeffs: &[Fp], domain_log2: u32) -> Vec<Fp> {
-    assert!(coeffs.len() <= (1usize << domain_log2));
-    if domain_log2 <= 24 {
-        let mut buf = vec![Fp::ZERO; 1usize << domain_log2];
-        buf[..coeffs.len()].copy_from_slice(coeffs);
-        ntt_dif_fp_bitrev(&mut buf);
-        return buf;
-    }
-    let coset_bits = domain_log2 - 24;
-    assert!(coset_bits <= 6, "max 64 disjoint cosets in KoalaBear (order 127)");
-    let num_cosets = 1usize << coset_bits;
-    let sub_len = 1usize << 24;
-    let tw_mont = build_twiddles_mont(24);
-    let mut out = vec![Fp::ZERO; num_cosets * sub_len];
-    for c in 0..num_cosets {
-        let dst = &mut out[c * sub_len..(c + 1) * sub_len];
-        ntt_dif_fp_coset_into(coeffs, c, dst, &tw_mont);
-    }
-    out
-}
-
 /// Cache-local recursive/iterative DIF NTT over `Fp4` (4-wide NEON SIMD: 1 `Fp4` = 1 `uint32x4_t`!).
 fn ntt_dif_fp4_local(blk: &mut [Fp4], tw_mont: &[u32], step: usize) {
     let len = blk.len();
@@ -818,31 +778,8 @@ pub fn ntt_dif_fp4_coset_into(coeffs: &[Fp4], coset_c: usize, buf: &mut [Fp4], t
     ntt_dif_fp4_bitrev_with_twiddles(buf, tw_mont);
 }
 
-/// Multi-Coset KoalaBear Bit-Reversed NTT over `Fp4` (supports `domain_log2 <= 30`).
-pub fn ntt_dif_fp4_multicoset(coeffs: &[Fp4], domain_log2: u32) -> Vec<Fp4> {
-    assert!(coeffs.len() <= (1usize << domain_log2));
-    if domain_log2 <= 24 {
-        let mut buf = vec![Fp4::ZERO; 1usize << domain_log2];
-        buf[..coeffs.len()].copy_from_slice(coeffs);
-        ntt_dif_fp4_bitrev(&mut buf);
-        return buf;
-    }
-    let coset_bits = domain_log2 - 24;
-    assert!(coset_bits <= 6, "max 64 disjoint cosets in KoalaBear");
-    let num_cosets = 1usize << coset_bits;
-    let sub_len = 1usize << 24;
-    let tw_mont = build_twiddles_mont(24);
-    let mut out = vec![Fp4::ZERO; num_cosets * sub_len];
-    for c in 0..num_cosets {
-        let dst = &mut out[c * sub_len..(c + 1) * sub_len];
-        ntt_dif_fp4_coset_into(coeffs, c, dst, &tw_mont);
-    }
-    out
-}
-
 /// Evaluate ONLY a single bit-reversed coset `leaf_idx` (size `2^fold_k`) of `coeffs` over `Fp`
 /// in `O(coeffs.len())` time without ever materializing the full `2^domain_log2` codeword in RAM!
-/// Bit-for-bit identical to `ntt_dif_fp_multicoset(coeffs, domain_log2)[leaf_idx*K..(leaf_idx+1)*K]`.
 pub fn eval_bitrev_coset_fp(
     coeffs: &[Fp],
     leaf_idx: usize,
