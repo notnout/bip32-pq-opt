@@ -463,7 +463,31 @@ fn optimize_whir_internal(
         }
     });
 
-    (best.expect("at least one feasible exact-wire WHIR schedule"), evaluated)
+    if let Some(winner) = best {
+        return (winner, evaluated);
+    }
+
+    // Slow-CPU fallback (e.g. small VMs without HW SHA-256): relax prover time cap & allow lower PoW!
+    let fallback_pows: &[u32] = &[12, 16, 20];
+    let mut fallback_best: Option<WhirCandidate> = None;
+    for (ks, rs) in &skeletons {
+        for &p in fallback_pows {
+            let pows = vec![p; ks.len()];
+            if let Some(c) = evaluate_exact_wire(
+                num_vars, regime, model, target_bits, digest_bytes, 2,
+                ks, rs, &pows, hw_sha256_mhps, f64::INFINITY, batch2_delta,
+            ) {
+                let better = match &fallback_best {
+                    None => true,
+                    Some(b) => c.est_prover_ms < b.est_prover_ms,
+                };
+                if better {
+                    fallback_best = Some(c);
+                }
+            }
+        }
+    }
+    (fallback_best.expect("at least one feasible exact-wire WHIR schedule"), evaluated)
 }
 
 /// Automatically emit `Bip32PqLean/GeneratedCert.lean` certifying ALL rounds (with O(1) Lean kernel proofs!).

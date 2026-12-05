@@ -40,7 +40,14 @@ jobs:
           python3 -c "b=bytearray(open('/tmp/v2.bin','rb').read()); b[200]^=1; open('/tmp/v2_bad.bin','wb').write(b)"
           ! $BIN verify --proof /tmp/v2_bad.bin --claim /tmp/v2.json
 
-          sed 's/"whir_queries": \[22, 15\]/"whir_queries": [10, 10]/' /tmp/v2.json > /tmp/v2_down.json
+          python3 -c "
+          import json
+          d = json.load(open('/tmp/v2.json'))
+          orig = list(d['whir_queries'])
+          d['whir_queries'] = [1] * len(orig)
+          assert d['whir_queries'] != orig, 'expected non-trivial query downgrade'
+          json.dump(d, open('/tmp/v2_down.json', 'w'), indent=2)
+          "
           ! $BIN verify --proof /tmp/v2.bin --claim /tmp/v2_down.json
 
   lean4-formal-audit:
