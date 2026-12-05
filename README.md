@@ -137,8 +137,6 @@ All formal proofs live in [`Bip32PqLean/`](Bip32PqLean/) in **pure Lean 4** (zer
 | [`FieldSecp256k1.lean`](Bip32PqLean/FieldSecp256k1.lean) & [`Bip86Spec.lean`](Bip32PqLean/Bip86Spec.lean) | `G` on `secp256k1`, modular witness soundness, chord slope uniqueness, 8×32 windowed offset cancellation & non-collision, Taproot even-$y$ normalization |
 | [`WhirSoundness.lean`](Bip32PqLean/WhirSoundness.lean) & [`GeneratedCert.lean`](Bip32PqLean/GeneratedCert.lean) | QROM/ROM Johnson & Capacity soundness bounds, Octopus merged Merkle upper bound, and auto-emitted certificates for every active WHIR schedule |
 
-> **Real Cryptographic Bug Caught by Lean 4 During Development:** When upgrading SHA-512 modular additions from 16-bit to 24-bit limbs, checking carries in `T_byte` (`0..255`) passed every honest test — but `SparseBase4.lean::sha512_24bit_add_no_overflow` immediately proved `2^24 - 1 + 255 * 2^24 < KOALA_P` is **FALSE** because a malicious prover could set `c = 127` (`127 * 2^24 = 2,130,706,432 ≡ -1 mod KOALA_P`!) to forge an invalid addition. Replaced with an 8-row `T_u3` carry table (`c ∈ [0..7]`) and formally proved non-overflow (`8 * 2^24 - 1 << KOALA_P`).
-
 ---
 
 ## Repository Layout
