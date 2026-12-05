@@ -110,4 +110,35 @@ theorem chord_slope_unique {lam1 lam2 dx dxInv dy p : Nat}
   rw [← step1, ← step2]
   exact hmul
 
+/-- Complement `2^256 - SECP_N` used by `gadget_secp256k1.rs::enforce_lt_secp_n`. -/
+def SECP_N_COMP : Nat := 2 ^ 256 - SECP_N
+
+theorem secp_n_lt_256 : SECP_N < 2 ^ 256 ∧ SECP_N + SECP_N_COMP = 2 ^ 256 := by
+  decide
+
+/-- Soundness of `enforce_lt_secp_n`: for any 256-bit integer `x < 2^256`,
+    `x < SECP_N` holds if and only if adding the complement `SECP_N_COMP = 2^256 - SECP_N`
+    produces zero carry-out (`x + SECP_N_COMP < 2^256`)! -/
+theorem enforce_lt_secp_n_sound {x : Nat} (_hx : x < 2 ^ 256) :
+    x < SECP_N ↔ x + SECP_N_COMP < 2 ^ 256 := by
+  have hsum := secp_n_lt_256.2
+  omega
+
+/-- Exact soundness of `gadget_secp256k1.rs::gadget_mod_add` (BIP-32 scalar addition `mod SECP_N`):
+    given canonical inputs `a < n`, `b < n`, canonical output `r < n`, and boolean quotient `q ≤ 1`
+    satisfying `a + b = q * n + r`, we MUST have `r = (a + b) % n`! -/
+theorem bip32_scalar_mod_n_add_sound {a b r q n : Nat}
+    (_ha : a < n) (_hb : b < n) (hr : r < n) (_hq : q ≤ 1) (heq : a + b = q * n + r) :
+    r = (a + b) % n := by
+  rw [heq, Nat.add_comm (q * n) r, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hr]
+
+/-- Exact soundness of `gadget_secp256k1.rs::enforce_u256_nonzero`:
+    if `s * inv ≡ 1 (mod p)` for `p > 1`, then `s` CANNOT be zero! -/
+theorem u256_nonzero_witness_sound {s inv p : Nat} (_hp : 1 < p) (h : (s * inv) % p = 1) :
+    s ≠ 0 := by
+  intro hs
+  subst hs
+  simp only [Nat.zero_mul, Nat.zero_mod] at h
+  omega
+
 end Bip32PqLean.Secp256k1

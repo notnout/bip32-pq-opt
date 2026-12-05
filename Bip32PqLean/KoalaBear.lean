@@ -173,4 +173,110 @@ theorem koala_barrett_mul_exact (a b : Nat) (ha : a < KOALA_P) (hb : b < KOALA_P
     have hlt1 : prod - q * KOALA_P < KOALA_P := by omega
     rw [← hmod1, Nat.mod_eq_of_lt hlt1]
 
+/-!
+## Universal Exactness of 4-Wide ARM64 NEON SIMD Montgomery Multiplication (`koala.rs`)
+-/
+
+def POW32 : Nat := 2 ^ 32
+def KOALA_R_MOD_P : Nat := 0x01fffffe
+def KOALA_MONT_MU : Nat := 0x7effffff
+def KOALA_R_INV_MOD_P : Nat := 0x3f010000
+
+/-- Machine-checked Montgomery constants: `R = 2^32 % P`, `MU = -P^{-1} mod 2^32`, `R * R_INV ≡ 1 (mod P)`. -/
+theorem koala_mont_constants_spec :
+    POW32 % KOALA_P = KOALA_R_MOD_P ∧
+    (KOALA_P * KOALA_MONT_MU + 1) % POW32 = 0 ∧
+    (POW32 * KOALA_R_INV_MOD_P) % KOALA_P = 1 := by
+  decide
+
+/-- Exact mirror of `rust/src/koala.rs::neon_mont_mul` / `scalar_mont_mul`. -/
+def koalaMontMul (a bMont : Nat) : Nat :=
+  let prod := a * bMont
+  let q := ((prod % POW32) * KOALA_MONT_MU) % POW32
+  let t := (prod + q * KOALA_P) / POW32
+  if t ≥ KOALA_P then t - KOALA_P else t
+
+/-- **Universal 4-Wide NEON Montgomery Theorem**: for ALL `a, b < KOALA_P` (`4.5 × 10^18` pairs),
+    with pre-scaled twiddle `bMont = (b * R) % P`:
+    1. `prod + q * P < 2^64` (zero `u64` overflow in NEON `vmlal_u32` / `vmlal_high_u32`!)
+    2. `(prod + q * P) % 2^32 = 0` (exact division by `2^32` via `vuzp2q_u32`!)
+    3. `koalaMontMul a bMont = (a * b) % KOALA_P`! -/
+theorem koala_mont_mul_exact {a b : Nat} (ha : a < KOALA_P) (_hb : b < KOALA_P) :
+    let bMont := (b * KOALA_R_MOD_P) % KOALA_P
+    let prod := a * bMont
+    let q := ((prod % POW32) * KOALA_MONT_MU) % POW32
+    prod + q * KOALA_P < POW64 ∧
+    (prod + q * KOALA_P) % POW32 = 0 ∧
+    koalaMontMul a bMont = (a * b) % KOALA_P := by
+  dsimp only
+  let bMont := (b * KOALA_R_MOD_P) % KOALA_P
+  let prod := a * bMont
+  let q := ((prod % POW32) * KOALA_MONT_MU) % POW32
+  change prod + q * KOALA_P < POW64 ∧ (prod + q * KOALA_P) % POW32 = 0 ∧ koalaMontMul a bMont = (a * b) % KOALA_P
+  have hbm_lt : bMont < KOALA_P := Nat.mod_lt _ (by decide)
+  have hprod_lt : prod < KOALA_P * KOALA_P := Nat.mul_lt_mul_of_lt_of_lt ha hbm_lt
+  have hq_lt : q < POW32 := Nat.mod_lt _ (by decide)
+  have hqp_lt : q * KOALA_P < POW32 * KOALA_P := Nat.mul_lt_mul_of_pos_right hq_lt (by decide)
+  have hno_ov : prod + q * KOALA_P < POW64 := by
+    have hbound : KOALA_P * KOALA_P + POW32 * KOALA_P ≤ POW64 := by decide
+    omega
+  have hdiv : (prod + q * KOALA_P) % POW32 = 0 := by
+    have hmu : (KOALA_P * KOALA_MONT_MU + 1) % POW32 = 0 := koala_mont_constants_spec.2.1
+    calc (prod + q * KOALA_P) % POW32
+        = (prod % POW32 + (q * KOALA_P) % POW32) % POW32 := Nat.add_mod _ _ _
+      _ = (prod % POW32 + (prod % POW32 * KOALA_MONT_MU * KOALA_P) % POW32) % POW32 := by
+            have hqm : (q * KOALA_P) % POW32 = (prod % POW32 * KOALA_MONT_MU * KOALA_P) % POW32 := by
+              rw [Nat.mul_mod q KOALA_P, Nat.mod_mod, ← Nat.mul_mod]
+            rw [hqm]
+      _ = (prod % POW32 + prod % POW32 * (KOALA_P * KOALA_MONT_MU)) % POW32 := by
+            rw [Nat.mul_assoc (prod % POW32), Nat.mul_comm KOALA_MONT_MU KOALA_P, Nat.add_mod_mod]
+      _ = (prod % POW32 * (KOALA_P * KOALA_MONT_MU + 1)) % POW32 := by
+            rw [Nat.mul_add, Nat.mul_one, Nat.add_comm]
+      _ = 0 := by
+            rw [Nat.mul_mod, hmu, Nat.mul_zero, Nat.zero_mod]
+  refine ⟨hno_ov, hdiv, ?_⟩
+  unfold koalaMontMul
+  dsimp only
+  let t := (prod + q * KOALA_P) / POW32
+  change (if t ≥ KOALA_P then t - KOALA_P else t) = (a * b) % KOALA_P
+  have ht_eq : t * POW32 = prod + q * KOALA_P := by
+    have := Nat.div_add_mod (prod + q * KOALA_P) POW32
+    rw [hdiv, Nat.add_zero, Nat.mul_comm] at this
+    exact this
+  have ht_lt : t < 2 * KOALA_P := by
+    have hpp : KOALA_P * KOALA_P + POW32 * KOALA_P ≤ 2 * KOALA_P * POW32 := by decide
+    have hlt : t * POW32 < 2 * KOALA_P * POW32 := by omega
+    exact Nat.lt_of_mul_lt_mul_right hlt
+  have hmod_t : t % KOALA_P = (a * b) % KOALA_P := by
+    have h1 : (t * POW32) % KOALA_P = prod % KOALA_P := by
+      rw [ht_eq, Nat.add_mul_mod_self_right]
+    have hprod_mod : prod % KOALA_P = (a * b * POW32) % KOALA_P := by
+      have hR : POW32 % KOALA_P = KOALA_R_MOD_P := koala_mont_constants_spec.1
+      calc (a * ((b * KOALA_R_MOD_P) % KOALA_P)) % KOALA_P
+          = (a % KOALA_P * ((b * KOALA_R_MOD_P) % KOALA_P)) % KOALA_P := by rw [Nat.mul_mod, Nat.mod_mod]
+        _ = (a * (b * KOALA_R_MOD_P)) % KOALA_P := (Nat.mul_mod _ _ _).symm
+        _ = ((a * b) * (POW32 % KOALA_P)) % KOALA_P := by rw [← hR, Nat.mul_assoc]
+        _ = (a * b * POW32) % KOALA_P := by rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod]
+    have h2 : (t * POW32 * KOALA_R_INV_MOD_P) % KOALA_P =
+        (a * b * POW32 * KOALA_R_INV_MOD_P) % KOALA_P := by
+      rw [Nat.mul_mod (t * POW32), h1, hprod_mod, ← Nat.mul_mod]
+    have hinv : (POW32 * KOALA_R_INV_MOD_P) % KOALA_P = 1 := koala_mont_constants_spec.2.2
+    have hL : (t * POW32 * KOALA_R_INV_MOD_P) % KOALA_P = t % KOALA_P := by
+      rw [Nat.mul_assoc, Nat.mul_mod, hinv, Nat.mul_one, Nat.mod_mod]
+    have hR : (a * b * POW32 * KOALA_R_INV_MOD_P) % KOALA_P = (a * b) % KOALA_P := by
+      rw [Nat.mul_assoc (a * b), Nat.mul_mod, hinv, Nat.mul_one, Nat.mod_mod]
+    rw [← hL, ← hR]
+    exact h2
+  by_cases hge : t ≥ KOALA_P
+  · simp only [hge, ↓reduceIte]
+    have hsub : t = (t - KOALA_P) + KOALA_P := (Nat.sub_add_cancel hge).symm
+    have hlt2 : t - KOALA_P < KOALA_P := by omega
+    calc t - KOALA_P = (t - KOALA_P) % KOALA_P := (Nat.mod_eq_of_lt hlt2).symm
+      _ = ((t - KOALA_P) + KOALA_P) % KOALA_P := (Nat.add_mod_right _ _).symm
+      _ = t % KOALA_P := by rw [← hsub]
+      _ = (a * b) % KOALA_P := hmod_t
+  · simp only [hge, ↓reduceIte]
+    have hlt1 : t < KOALA_P := by omega
+    rw [← Nat.mod_eq_of_lt hlt1, hmod_t]
+
 end Bip32PqLean.KoalaBear

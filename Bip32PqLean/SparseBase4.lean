@@ -212,4 +212,32 @@ theorem sha_and8_sparse_exact {x y : Nat} (hx : x < 16) (hy : y < 16) :
   have h2 := allLt_sound h1 y hy
   exact of_decide_eq_true h2
 
+/-- Exact algebraic proof of the fused SHA-512 `S0(a)` column identity `h27 = hi2 + hi7`
+    for ALL 256 bytes `b < 256` (directly from `sparse8_lo_elimination_exact` in O(1) kernel time!):
+    `4^6 * sp8(b % 4) + 4^1 * sp8(b % 128) + 4^8 * (sp8(b / 4) + sp8(b / 128)) = (4^6 + 4^1) * sp8(b)`! -/
+theorem sha512_fused_h27_exact {b : Nat} (hb : b < 256) :
+    4096 * sp8 (b % 4) + 4 * sp8 (b % 128) + 65536 * (sp8 (b / 4) + sp8 (b / 128)) = 4100 * sp8 b := by
+  have h2 := sparse8_lo_elimination_exact hb (s := 2) (by decide) (by decide)
+  have h7 := sparse8_lo_elimination_exact hb (s := 7) (by decide) (by decide)
+  change sp8 (b % 4) + 16 * sp8 (b / 4) = sp8 b at h2
+  change sp8 (b % 128) + 16384 * sp8 (b / 128) = sp8 b at h7
+  omega
+
+/-- Exact algebraic proof of the fused SHA-512 `s0(w)` column identity `h17 = hi1 + hi7`
+    for ALL 256 bytes `b < 256`:
+    `4^7 * sp8(b % 2) + 4^1 * sp8(b % 128) + 4^8 * (sp8(b / 2) + sp8(b / 128)) = (4^7 + 4^1) * sp8(b)`! -/
+theorem sha512_fused_h17_exact {b : Nat} (hb : b < 256) :
+    16384 * sp8 (b % 2) + 4 * sp8 (b % 128) + 65536 * (sp8 (b / 2) + sp8 (b / 128)) = 16388 * sp8 b := by
+  have h1 := sparse8_lo_elimination_exact hb (s := 1) (by decide) (by decide)
+  have h7 := sparse8_lo_elimination_exact hb (s := 7) (by decide) (by decide)
+  change sp8 (b % 2) + 4 * sp8 (b / 2) = sp8 b at h1
+  change sp8 (b % 128) + 16384 * sp8 (b / 128) = sp8 b at h7
+  omega
+
+/-- Non-overflow proof for SHA-256 16-bit limb modular addition `enforce_add_mod32`:
+    up to 6 dynamic 16-bit operands + constant + carry-in `≤ 7` has max sum `< 500,000 << KOALA_P`! -/
+theorem sha256_add_mod32_no_overflow :
+    7 * (2 ^ 16 - 1) + 7 < KOALA_P ∧ (2 ^ 16 - 1) + 7 * 2 ^ 16 < KOALA_P := by
+  decide
+
 end Bip32PqLean.SparseBase4

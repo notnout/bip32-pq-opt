@@ -395,4 +395,82 @@ theorem zk_blinding_capacity_margin :
     4 * 8 ≤ 32 := by
   decide
 
+/-- **Joint WHIR Zero-Knowledge Blinding Margin**: even combining ALL Round-2 coset openings (`q_2`),
+    ALL Round-2 WHIR internal folding sumcheck rounds (`k_2`), AND ALL OOD evaluations (`ood = 2`),
+    every coset sub-polynomial retains > 3.2× (`final_vars = 7`) and > 2.2× (`final_vars = 6`)
+    surplus of independent uniform `F_{p^4}` random blinds! -/
+theorem zk_joint_rank_blinding_margin :
+    3 * (15 + 3 + 2) < 64 ∧
+    2 * (8 + 4 + 2) < 32 := by
+  decide
+
+/-- Exact inductive proof of the **Chiesa–Forbes–Spooner (CFS17)** separable sumcheck mask
+    hypercube-sum identity over `{0, 1}^m`:
+    for ANY `m ≥ 1`, constant term `a0`, and variable-sum contributions `cs : List Int` (length `m`),
+    summing `a0 + Σ_{i=0}^{m-1} cs[i] * x_i` over all `x ∈ {0, 1}^m` equals
+    `2^m * a0 + 2^(m - 1) * (cs.sum)`! -/
+def cfsHypercubeSum (a0 : Int) : List Int → Int
+  | []      => a0
+  | c :: cs => cfsHypercubeSum a0 cs + cfsHypercubeSum (a0 + c) cs
+
+def listSumInt : List Int → Int
+  | []      => 0
+  | c :: cs => c + listSumInt cs
+
+theorem two_pow_succ_int (n : Nat) :
+    ((2 : Int) ^ (n + 1)) = (2 : Int) ^ n + (2 : Int) ^ n := by
+  rw [Int.pow_succ]
+  have h2 : (2 : Int) = 1 + 1 := rfl
+  rw [Int.mul_comm, h2, Int.add_mul, Int.one_mul]
+
+theorem cfsHypercubeSum_add_const (a0 d : Int) (cs : List Int) :
+    cfsHypercubeSum (a0 + d) cs = cfsHypercubeSum a0 cs + (2 ^ cs.length : Int) * d := by
+  induction cs generalizing a0 with
+  | nil =>
+      simp only [cfsHypercubeSum, List.length_nil, Int.pow_zero, Int.one_mul]
+  | cons c rest ih =>
+      simp only [cfsHypercubeSum, List.length_cons]
+      have h1 := ih a0
+      have h2 := ih (a0 + c)
+      have h3 : a0 + d + c = a0 + c + d := by omega
+      rw [h1, h3, h2, two_pow_succ_int, Int.add_mul]
+      omega
+
+theorem cfs17_hypercube_sum_exact (a0 : Int) (c0 : Int) (rest : List Int) :
+    cfsHypercubeSum a0 (c0 :: rest) =
+      (2 ^ (rest.length + 1) : Int) * a0 + (2 ^ rest.length : Int) * listSumInt (c0 :: rest) := by
+  induction rest generalizing a0 c0 with
+  | nil =>
+      simp only [cfsHypercubeSum, listSumInt, List.length_nil, Nat.zero_add, Int.pow_zero, Int.one_mul, Int.add_zero]
+      have h2 : (2 ^ 1 : Int) = 2 := by decide
+      rw [h2]
+      omega
+  | cons c1 tail ih =>
+      simp only [cfsHypercubeSum, listSumInt, List.length_cons] at ih ⊢
+      have hL := ih a0 c1
+      have hR := ih (a0 + c0) c1
+      rw [hL, hR]
+      have hR1 : (2 : Int) ^ (tail.length + 1) * (a0 + c0) =
+          (2 : Int) ^ (tail.length + 1) * a0 + (2 : Int) ^ (tail.length + 1) * c0 := Int.mul_add _ _ _
+      have hR2 : (2 : Int) ^ (tail.length + 1 + 1) * a0 =
+          (2 : Int) ^ (tail.length + 1) * a0 + (2 : Int) ^ (tail.length + 1) * a0 := by
+        rw [two_pow_succ_int, Int.add_mul]
+      have hR3 : (2 : Int) ^ (tail.length + 1) * (c0 + (c1 + listSumInt tail)) =
+          (2 : Int) ^ (tail.length + 1) * c0 +
+          ((2 : Int) ^ tail.length * (c1 + listSumInt tail) + (2 : Int) ^ tail.length * (c1 + listSumInt tail)) := by
+        rw [Int.mul_add, two_pow_succ_int tail.length, Int.add_mul, Int.add_mul]
+      omega
+
+/-- Domain separation of internal Davies–Meyer Merkle nodes (`MERKLE_NODE_IV = SHA256("bip32-pq-opt:merkle-node:v1")`)
+    from standard FIPS 180-4 `SHA256_IV`! -/
+def SHA256_IV_WORDS : List Nat :=
+  [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
+def MERKLE_NODE_IV_WORDS : List Nat :=
+  [0xb309d15b, 0xabd0860c, 0x1a8ddf9b, 0x9229ba55, 0xc5e0776b, 0xf7ba4501, 0x442f9175, 0x3e72bc13]
+
+theorem merkle_node_iv_distinct_from_sha256_iv :
+    MERKLE_NODE_IV_WORDS ≠ SHA256_IV_WORDS := by
+  decide
+
 end Bip32PqLean.WhirSoundness

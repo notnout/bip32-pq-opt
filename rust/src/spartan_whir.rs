@@ -21,7 +21,7 @@
 
 use crate::koala::{pack_fp4_slice, unpack_fp4_slice, Fp, Fp4};
 use crate::r1cs::ConstraintSystem;
-use crate::rng::ZkRng;
+use crate::rng::{zeroize_fp, ZkRng};
 use crate::transcript::Transcript;
 use crate::whir_opt::{optimize_whir_exact_wire, Regime, SecurityModel, WhirCandidate};
 use crate::whir_pcs::{whir_commit, whir_prove_chained, whir_verify_chained, WhirConfig};
@@ -1370,8 +1370,8 @@ pub fn spartan_whir_prove(
     let mask_sc3 = CfsMask::sample(layout.log_w as usize, 2, &mut rng);
     mask_sc3.write_to_poly(&mut poly_w, &layout, layout.sc3_mask_start);
 
-    // 1. Commit to ZK-blinded `poly_w` via ONE Single-Poly WHIR Merkle Tree!
-    let (evals_w, tree_w, root_w) = whir_commit(cfg, &poly_w);
+    // 1. Commit to ZK-blinded `poly_w` via Streaming Single-Poly WHIR Merkle Tree (zero 537 MB buffer!)
+    let (tree_w, root_w) = whir_commit(cfg, &poly_w);
 
     let mut tr = Transcript::new(b"bip32-pq-zkp:zk-spartan-whir-gkr:v5");
     tr.absorb_bytes(0x01, journal);
@@ -1765,12 +1765,14 @@ pub fn spartan_whir_prove(
         cfg,
         &mut tr,
         &poly_w,
-        &evals_w,
         &tree_w,
         &u_w,
         claim_whir_w,
         Some((&extra_terms, extra_val)),
     );
+    // Securely wipe blinded witness polynomial & blinding scalars after proving!
+    zeroize_fp(&mut poly_w);
+    drop(rng);
 
     // 7. Serialize Complete Self-Contained Zero-Knowledge Proof!
     let mut out = Vec::with_capacity(whir_proof.len() + 12_000);

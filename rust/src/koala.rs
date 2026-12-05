@@ -14,6 +14,7 @@ pub const KOALA_W24: u32 = 0x6ac4_9f88;
 pub const KOALA_W: u32 = 3;
 
 /// Base field element in canonical representation `0 <= val < KOALA_P`.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fp(pub u32);
 
@@ -104,6 +105,10 @@ impl Neg for Fp {
 }
 /// Barrett reciprocal `floor(2^64 / KOALA_P)` for exact division-free ARM64 `umulh` multiplication!
 const KOALA_BARRETT_MU: u64 = ((1u128 << 64) / (KOALA_P as u128)) as u64;
+/// Montgomery constants for 4-wide ARM64 NEON SIMD butterflies:
+/// `R = 2^32 mod KOALA_P = 0x01ff_fffe`, `MU = -KOALA_P^{-1} mod 2^32 = 0x7eff_ffff`!
+pub const KOALA_R_MOD_P: u32 = 0x01ff_fffe;
+pub const KOALA_MONT_MU: u32 = 0x7eff_ffff;
 
 impl Mul for Fp {
     type Output = Self;
@@ -128,6 +133,7 @@ impl MulAssign for Fp {
 // Quartic Extension Field `F_{p^4} = F_p[X] / (X^4 - 3)` (~124-bit field!)
 // ============================================================================
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fp4(pub [Fp; 4]);
 
@@ -338,10 +344,192 @@ pub fn bit_reverse(x: usize, bits: u32) -> usize {
     }
 }
 
+// ============================================================================
+// 4-Wide ARM64 NEON SIMD Montgomery Butterflies (Zero External Crates!)
+// ============================================================================
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_add_mod(
+    u: std::arch::aarch64::uint32x4_t,
+    v: std::arch::aarch64::uint32x4_t,
+    vp: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::uint32x4_t {
+    use std::arch::aarch64::*;
+    let s = vaddq_u32(u, v);
+    let mask = vcgeq_u32(s, vp);
+    vsubq_u32(s, vandq_u32(mask, vp))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_sub_mod(
+    u: std::arch::aarch64::uint32x4_t,
+    v: std::arch::aarch64::uint32x4_t,
+    vp: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::uint32x4_t {
+    use std::arch::aarch64::*;
+    let d = vsubq_u32(u, v);
+    let mask = vcltq_u32(u, v);
+    vaddq_u32(d, vandq_u32(mask, vp))
+}
+
+/// Exact 4-wide NEON Montgomery multiply: given canonical `a ∈ [0, p)` and `b_mont = b * 2^32 mod p`,
+/// returns canonical `(a * b) mod p ∈ [0, p)` (never overflows u64: `p^2 + (2^32-1)*p < 3*2^62 < 2^64`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_mont_mul(
+    a: std::arch::aarch64::uint32x4_t,
+    b_mont: std::arch::aarch64::uint32x4_t,
+    vp: std::arch::aarch64::uint32x4_t,
+    vmu: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::uint32x4_t {
+    use std::arch::aarch64::*;
+    let prod_lo = vmull_u32(vget_low_u32(a), vget_low_u32(b_mont));
+    let prod_hi = vmull_high_u32(a, b_mont);
+    let ab_lo = vmulq_u32(a, b_mont);
+    let q = vmulq_u32(ab_lo, vmu);
+    let sum_lo = vmlal_u32(prod_lo, vget_low_u32(q), vget_low_u32(vp));
+    let sum_hi = vmlal_high_u32(prod_hi, q, vp);
+    let res = vuzp2q_u32(vreinterpretq_u32_u64(sum_lo), vreinterpretq_u32_u64(sum_hi));
+    let mask = vcgeq_u32(res, vp);
+    vsubq_u32(res, vandq_u32(mask, vp))
+}
+
+/// Scalar Montgomery multiply helper (used on non-aarch64 with pre-scaled `tw_mont` tables).
+#[inline(always)]
+fn scalar_mont_mul(a: Fp, b_mont: u32) -> Fp {
+    let prod = (a.0 as u64) * (b_mont as u64);
+    let q = (prod as u32).wrapping_mul(KOALA_MONT_MU);
+    let mut t = ((prod + (q as u64) * (KOALA_P as u64)) >> 32) as u32;
+    if t >= KOALA_P {
+        t -= KOALA_P;
+    }
+    Fp(t)
+}
+
+/// Precompute Montgomery-scaled twiddle table `[1*R, w*R, w^2*R, ..., w^(N/2-1)*R]` (`len = 2^(log_n-1)`).
+pub fn build_twiddles_mont(log_n: u32) -> Vec<u32> {
+    if log_n == 0 {
+        return Vec::new();
+    }
+    let half = 1usize << (log_n - 1);
+    let w_n = Fp::two_adic_root(log_n);
+    let r_fp = Fp(KOALA_R_MOD_P);
+    let mut tw = Vec::with_capacity(half);
+    let mut cur = r_fp;
+    for _ in 0..half {
+        tw.push(cur.0);
+        cur *= w_n;
+    }
+    tw
+}
+
+/// Butterfly loop over `(lo, hi)` of length `half` using Montgomery twiddles `tw_mont[j * step]`.
+#[inline]
+fn butterfly_fp_slice(lo: &mut [Fp], hi: &mut [Fp], tw_mont: &[u32], base_j: usize, step: usize) {
+    let len = lo.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 4 {
+            use std::arch::aarch64::*;
+            unsafe {
+                let vp = vdupq_n_u32(KOALA_P);
+                let vmu = vdupq_n_u32(KOALA_MONT_MU);
+                let lp = lo.as_mut_ptr() as *mut u32;
+                let hp = hi.as_mut_ptr() as *mut u32;
+                let mut j = 0usize;
+                if step == 1 {
+                    let tp = tw_mont.as_ptr().add(base_j);
+                    while j + 4 <= len {
+                        let u = vld1q_u32(lp.add(j));
+                        let v = vld1q_u32(hp.add(j));
+                        let tw = vld1q_u32(tp.add(j));
+                        vst1q_u32(lp.add(j), neon_add_mod(u, v, vp));
+                        let d = neon_sub_mod(u, v, vp);
+                        vst1q_u32(hp.add(j), neon_mont_mul(d, tw, vp, vmu));
+                        j += 4;
+                    }
+                } else {
+                    while j + 4 <= len {
+                        let u = vld1q_u32(lp.add(j));
+                        let v = vld1q_u32(hp.add(j));
+                        let idx0 = (base_j + j) * step;
+                        let tw_arr = [
+                            *tw_mont.get_unchecked(idx0),
+                            *tw_mont.get_unchecked(idx0 + step),
+                            *tw_mont.get_unchecked(idx0 + 2 * step),
+                            *tw_mont.get_unchecked(idx0 + 3 * step),
+                        ];
+                        let tw = vld1q_u32(tw_arr.as_ptr());
+                        vst1q_u32(lp.add(j), neon_add_mod(u, v, vp));
+                        let d = neon_sub_mod(u, v, vp);
+                        vst1q_u32(hp.add(j), neon_mont_mul(d, tw, vp, vmu));
+                        j += 4;
+                    }
+                }
+                while j < len {
+                    let u = lo[j];
+                    let v = hi[j];
+                    lo[j] = u + v;
+                    hi[j] = scalar_mont_mul(u - v, tw_mont[(base_j + j) * step]);
+                    j += 1;
+                }
+            }
+            return;
+        }
+    }
+    for j in 0..len {
+        let u = lo[j];
+        let v = hi[j];
+        lo[j] = u + v;
+        hi[j] = scalar_mont_mul(u - v, tw_mont[(base_j + j) * step]);
+    }
+}
+
+/// Butterfly loop over `(lo, hi)` of `Fp4` elements: each `Fp4` IS a single 4-lane NEON `uint32x4_t`!
+#[inline]
+fn butterfly_fp4_slice(lo: &mut [Fp4], hi: &mut [Fp4], tw_mont: &[u32], base_j: usize, step: usize) {
+    let len = lo.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        unsafe {
+            let vp = vdupq_n_u32(KOALA_P);
+            let vmu = vdupq_n_u32(KOALA_MONT_MU);
+            let lp = lo.as_mut_ptr() as *mut u32;
+            let hp = hi.as_mut_ptr() as *mut u32;
+            for j in 0..len {
+                let u = vld1q_u32(lp.add(j * 4));
+                let v = vld1q_u32(hp.add(j * 4));
+                let tw = vdupq_n_u32(*tw_mont.get_unchecked((base_j + j) * step));
+                vst1q_u32(lp.add(j * 4), neon_add_mod(u, v, vp));
+                let d = neon_sub_mod(u, v, vp);
+                vst1q_u32(hp.add(j * 4), neon_mont_mul(d, tw, vp, vmu));
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for j in 0..len {
+        let u = lo[j];
+        let v = hi[j];
+        let tw = tw_mont[(base_j + j) * step];
+        lo[j] = u + v;
+        let d = u - v;
+        hi[j] = Fp4([
+            scalar_mont_mul(d.0[0], tw),
+            scalar_mont_mul(d.0[1], tw),
+            scalar_mont_mul(d.0[2], tw),
+            scalar_mont_mul(d.0[3], tw),
+        ]);
+    }
+}
+
 /// Cache-local recursive/iterative DIF NTT on a single independent block of size `blk.len()`.
 /// Splits recursively down to L1-cache-resident size (`<= 4096` elems = 16 KB) so the last 12 stages
-/// run 100% inside L1 cache with ZERO DRAM round-trips!
-fn ntt_dif_fp_local(blk: &mut [Fp], twiddles: &[Fp], step: usize) {
+/// run 100% inside L1 cache with 4-wide NEON SIMD and ZERO DRAM round-trips!
+fn ntt_dif_fp_local(blk: &mut [Fp], tw_mont: &[u32], step: usize) {
     let len = blk.len();
     if len <= 4096 {
         let mut half = len / 2;
@@ -350,12 +538,7 @@ fn ntt_dif_fp_local(blk: &mut [Fp], twiddles: &[Fp], step: usize) {
             let sub_len = half * 2;
             for sub in blk.chunks_exact_mut(sub_len) {
                 let (lo, hi) = sub.split_at_mut(half);
-                for j in 0..half {
-                    let u = lo[j];
-                    let v = hi[j];
-                    lo[j] = u + v;
-                    hi[j] = (u - v) * twiddles[j * cur_step];
-                }
+                butterfly_fp_slice(lo, hi, tw_mont, 0, cur_step);
             }
             half >>= 1;
             cur_step <<= 1;
@@ -364,19 +547,13 @@ fn ntt_dif_fp_local(blk: &mut [Fp], twiddles: &[Fp], step: usize) {
     }
     let half = len / 2;
     let (lo, hi) = blk.split_at_mut(half);
-    for j in 0..half {
-        let u = lo[j];
-        let v = hi[j];
-        lo[j] = u + v;
-        hi[j] = (u - v) * twiddles[j * step];
-    }
-    ntt_dif_fp_local(lo, twiddles, step << 1);
-    ntt_dif_fp_local(hi, twiddles, step << 1);
+    butterfly_fp_slice(lo, hi, tw_mont, 0, step);
+    ntt_dif_fp_local(lo, tw_mont, step << 1);
+    ntt_dif_fp_local(hi, tw_mont, step << 1);
 }
 
-/// Internal DIF radix-2 NTT over `Fp` using precomputed twiddles of length `buf.len() / 2`.
-/// Parallelizes top global stages across 18 cores, then switches ONCE to L1-cache-fused local NTTs!
-fn ntt_dif_fp_bitrev_with_twiddles(buf: &mut [Fp], twiddles: &[Fp]) {
+/// Internal DIF radix-2 NTT over `Fp` using Montgomery-scaled twiddles of length `buf.len() / 2`.
+pub fn ntt_dif_fp_bitrev_with_twiddles(buf: &mut [Fp], tw_mont: &[u32]) {
     let n = buf.len();
     assert!(n.is_power_of_two());
     let log_n = n.trailing_zeros();
@@ -386,7 +563,7 @@ fn ntt_dif_fp_bitrev_with_twiddles(buf: &mut [Fp], twiddles: &[Fp]) {
 
     let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
     if n < 32768 {
-        ntt_dif_fp_local(buf, twiddles, 1);
+        ntt_dif_fp_local(buf, tw_mont, 1);
         return;
     }
 
@@ -396,24 +573,22 @@ fn ntt_dif_fp_bitrev_with_twiddles(buf: &mut [Fp], twiddles: &[Fp]) {
         let block_len = half * 2;
         let num_blocks = n / block_len;
         if num_blocks >= n_threads {
-            // All remaining stages are 100% independent per block -> ONE scope, L1-cache-fused!
             let blocks_per_thread = (num_blocks + n_threads - 1) / n_threads;
             let elems_per_thread = blocks_per_thread * block_len;
             thread::scope(|s| {
                 for chunk in buf.chunks_mut(elems_per_thread) {
                     s.spawn(move || {
                         for blk in chunk.chunks_exact_mut(block_len) {
-                            ntt_dif_fp_local(blk, twiddles, step);
+                            ntt_dif_fp_local(blk, tw_mont, step);
                         }
                     });
                 }
             });
             return;
         }
-        // Global early stages (`num_blocks < n_threads`): parallelize inside each block!
         for blk in buf.chunks_exact_mut(block_len) {
             let (lo, hi) = blk.split_at_mut(half);
-            let chunk_sz = (half + n_threads - 1) / n_threads;
+            let chunk_sz = ((half + n_threads - 1) / n_threads + 3) & !3;
             thread::scope(|s| {
                 for (t_idx, (lc, hc)) in lo
                     .chunks_mut(chunk_sz)
@@ -422,12 +597,7 @@ fn ntt_dif_fp_bitrev_with_twiddles(buf: &mut [Fp], twiddles: &[Fp]) {
                 {
                     let base_j = t_idx * chunk_sz;
                     s.spawn(move || {
-                        for (off, (a, b)) in lc.iter_mut().zip(hc.iter_mut()).enumerate() {
-                            let u = *a;
-                            let v = *b;
-                            *a = u + v;
-                            *b = (u - v) * twiddles[(base_j + off) * step];
-                        }
+                        butterfly_fp_slice(lc, hc, tw_mont, base_j, step);
                     });
                 }
             });
@@ -437,8 +607,7 @@ fn ntt_dif_fp_bitrev_with_twiddles(buf: &mut [Fp], twiddles: &[Fp]) {
     }
 }
 
-/// Parallel DIF Radix-2 NTT over `Fp`: takes coefficient vector `coeffs` (zero-padded to `N = 2^log_n`)
-/// and outputs `evals_br[idx] = f(w^(bit_reverse(idx, log_n)))` in place!
+/// Parallel DIF Radix-2 NTT over `Fp`: outputs `evals_br[idx] = f(w^(bit_reverse(idx, log_n)))` in place!
 pub fn ntt_dif_fp_bitrev(buf: &mut [Fp]) {
     let n = buf.len();
     assert!(n.is_power_of_two());
@@ -446,18 +615,55 @@ pub fn ntt_dif_fp_bitrev(buf: &mut [Fp]) {
     if log_n == 0 {
         return;
     }
-    let w_n = Fp::two_adic_root(log_n);
-    let mut twiddles = Vec::with_capacity(n / 2);
-    let mut cur = Fp::ONE;
-    for _ in 0..(n / 2) {
-        twiddles.push(cur);
-        cur *= w_n;
-    }
-    ntt_dif_fp_bitrev_with_twiddles(buf, &twiddles);
+    let tw_mont = build_twiddles_mont(log_n);
+    ntt_dif_fp_bitrev_with_twiddles(buf, &tw_mont);
 }
 
-/// Multi-Coset KoalaBear Bit-Reversed NTT over `Fp` supporting domains up to `2^30` (`64` disjoint
-/// cosets `3^c * H_24` in pure 31-bit `F_p`, since `|F_p^*| / 2^24 = 127` is odd and `gcd(2^k, 127) = 1`)!
+/// Fill `buf` (`len = 2^sub_log2`) with bit-reversed evaluations of `coeffs` on coset `3^coset_c * H_{sub_log2}`!
+/// Enables zero-bloat streaming multi-coset WHIR commitment using ONLY 1 coset buffer (`64 MB` for `2^24`).
+pub fn ntt_dif_fp_coset_into(coeffs: &[Fp], coset_c: usize, buf: &mut [Fp], tw_mont: &[u32]) {
+    let sub_len = buf.len();
+    assert!(coeffs.len() <= sub_len);
+    let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
+    if coset_c == 0 {
+        buf[..coeffs.len()].copy_from_slice(coeffs);
+    } else {
+        let alpha = Fp(KOALA_W).pow(coset_c as u64);
+        let chunk = (coeffs.len() + n_threads - 1) / n_threads;
+        thread::scope(|s| {
+            for (t, (d_ch, c_ch)) in buf[..coeffs.len()]
+                .chunks_mut(chunk)
+                .zip(coeffs.chunks(chunk))
+                .enumerate()
+            {
+                let start = (t * chunk) as u64;
+                s.spawn(move || {
+                    let mut a_pow = alpha.pow(start);
+                    for (d, &cv) in d_ch.iter_mut().zip(c_ch.iter()) {
+                        *d = cv * a_pow;
+                        a_pow *= alpha;
+                    }
+                });
+            }
+        });
+    }
+    if coeffs.len() < sub_len {
+        let rem = &mut buf[coeffs.len()..];
+        if rem.len() >= 65536 {
+            let chunk = (rem.len() + n_threads - 1) / n_threads;
+            thread::scope(|s| {
+                for ch in rem.chunks_mut(chunk) {
+                    s.spawn(move || ch.fill(Fp::ZERO));
+                }
+            });
+        } else {
+            rem.fill(Fp::ZERO);
+        }
+    }
+    ntt_dif_fp_bitrev_with_twiddles(buf, tw_mont);
+}
+
+/// Multi-Coset KoalaBear Bit-Reversed NTT over `Fp` (kept for compatibility & unit cross-checks).
 pub fn ntt_dif_fp_multicoset(coeffs: &[Fp], domain_log2: u32) -> Vec<Fp> {
     assert!(coeffs.len() <= (1usize << domain_log2));
     if domain_log2 <= 24 {
@@ -470,49 +676,17 @@ pub fn ntt_dif_fp_multicoset(coeffs: &[Fp], domain_log2: u32) -> Vec<Fp> {
     assert!(coset_bits <= 6, "max 64 disjoint cosets in KoalaBear (order 127)");
     let num_cosets = 1usize << coset_bits;
     let sub_len = 1usize << 24;
-    let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
-
-    // Precompute H_24 twiddles ONCE and reuse across all `2^coset_bits` cosets!
-    let w24 = Fp::two_adic_root(24);
-    let mut twiddles = Vec::with_capacity(sub_len / 2);
-    let mut cur = Fp::ONE;
-    for _ in 0..(sub_len / 2) {
-        twiddles.push(cur);
-        cur *= w24;
-    }
-
+    let tw_mont = build_twiddles_mont(24);
     let mut out = vec![Fp::ZERO; num_cosets * sub_len];
     for c in 0..num_cosets {
         let dst = &mut out[c * sub_len..(c + 1) * sub_len];
-        if c == 0 {
-            dst[..coeffs.len()].copy_from_slice(coeffs);
-        } else {
-            let alpha = Fp(KOALA_W).pow(c as u64);
-            let chunk = (coeffs.len() + n_threads - 1) / n_threads;
-            thread::scope(|s| {
-                for (t, (d_ch, c_ch)) in dst[..coeffs.len()]
-                    .chunks_mut(chunk)
-                    .zip(coeffs.chunks(chunk))
-                    .enumerate()
-                {
-                    let start = (t * chunk) as u64;
-                    s.spawn(move || {
-                        let mut a_pow = alpha.pow(start);
-                        for (d, &cv) in d_ch.iter_mut().zip(c_ch.iter()) {
-                            *d = cv * a_pow;
-                            a_pow *= alpha;
-                        }
-                    });
-                }
-            });
-        }
-        ntt_dif_fp_bitrev_with_twiddles(dst, &twiddles);
+        ntt_dif_fp_coset_into(coeffs, c, dst, &tw_mont);
     }
     out
 }
 
-/// Cache-local recursive/iterative DIF NTT over `Fp4` (`<= 1024` elems = 16 KB L1 cache!).
-fn ntt_dif_fp4_local(blk: &mut [Fp4], twiddles: &[Fp], step: usize) {
+/// Cache-local recursive/iterative DIF NTT over `Fp4` (4-wide NEON SIMD: 1 `Fp4` = 1 `uint32x4_t`!).
+fn ntt_dif_fp4_local(blk: &mut [Fp4], tw_mont: &[u32], step: usize) {
     let len = blk.len();
     if len <= 1024 {
         let mut half = len / 2;
@@ -521,12 +695,7 @@ fn ntt_dif_fp4_local(blk: &mut [Fp4], twiddles: &[Fp], step: usize) {
             let sub_len = half * 2;
             for sub in blk.chunks_exact_mut(sub_len) {
                 let (lo, hi) = sub.split_at_mut(half);
-                for j in 0..half {
-                    let u = lo[j];
-                    let v = hi[j];
-                    lo[j] = u + v;
-                    hi[j] = (u - v).scale_fp(twiddles[j * cur_step]);
-                }
+                butterfly_fp4_slice(lo, hi, tw_mont, 0, cur_step);
             }
             half >>= 1;
             cur_step <<= 1;
@@ -535,17 +704,12 @@ fn ntt_dif_fp4_local(blk: &mut [Fp4], twiddles: &[Fp], step: usize) {
     }
     let half = len / 2;
     let (lo, hi) = blk.split_at_mut(half);
-    for j in 0..half {
-        let u = lo[j];
-        let v = hi[j];
-        lo[j] = u + v;
-        hi[j] = (u - v).scale_fp(twiddles[j * step]);
-    }
-    ntt_dif_fp4_local(lo, twiddles, step << 1);
-    ntt_dif_fp4_local(hi, twiddles, step << 1);
+    butterfly_fp4_slice(lo, hi, tw_mont, 0, step);
+    ntt_dif_fp4_local(lo, tw_mont, step << 1);
+    ntt_dif_fp4_local(hi, tw_mont, step << 1);
 }
 
-fn ntt_dif_fp4_bitrev_with_twiddles(buf: &mut [Fp4], twiddles: &[Fp]) {
+pub fn ntt_dif_fp4_bitrev_with_twiddles(buf: &mut [Fp4], tw_mont: &[u32]) {
     let n = buf.len();
     assert!(n.is_power_of_two());
     let log_n = n.trailing_zeros();
@@ -555,7 +719,7 @@ fn ntt_dif_fp4_bitrev_with_twiddles(buf: &mut [Fp4], twiddles: &[Fp]) {
 
     let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
     if n < 16384 {
-        ntt_dif_fp4_local(buf, twiddles, 1);
+        ntt_dif_fp4_local(buf, tw_mont, 1);
         return;
     }
 
@@ -571,7 +735,7 @@ fn ntt_dif_fp4_bitrev_with_twiddles(buf: &mut [Fp4], twiddles: &[Fp]) {
                 for chunk in buf.chunks_mut(elems_per_thread) {
                     s.spawn(move || {
                         for blk in chunk.chunks_exact_mut(block_len) {
-                            ntt_dif_fp4_local(blk, twiddles, step);
+                            ntt_dif_fp4_local(blk, tw_mont, step);
                         }
                     });
                 }
@@ -589,12 +753,7 @@ fn ntt_dif_fp4_bitrev_with_twiddles(buf: &mut [Fp4], twiddles: &[Fp]) {
                 {
                     let base_j = t_idx * chunk_sz;
                     s.spawn(move || {
-                        for (off, (a, b)) in lc.iter_mut().zip(hc.iter_mut()).enumerate() {
-                            let u = *a;
-                            let v = *b;
-                            *a = u + v;
-                            *b = (u - v).scale_fp(twiddles[(base_j + off) * step]);
-                        }
+                        butterfly_fp4_slice(lc, hc, tw_mont, base_j, step);
                     });
                 }
             });
@@ -612,14 +771,51 @@ pub fn ntt_dif_fp4_bitrev(buf: &mut [Fp4]) {
     if log_n == 0 {
         return;
     }
-    let w_n = Fp::two_adic_root(log_n);
-    let mut twiddles = Vec::with_capacity(n / 2);
-    let mut cur = Fp::ONE;
-    for _ in 0..(n / 2) {
-        twiddles.push(cur);
-        cur *= w_n;
+    let tw_mont = build_twiddles_mont(log_n);
+    ntt_dif_fp4_bitrev_with_twiddles(buf, &tw_mont);
+}
+
+/// Fill `buf` (`len = 2^sub_log2`) with bit-reversed `Fp4` evaluations of `coeffs` on coset `3^coset_c * H_{sub_log2}`!
+pub fn ntt_dif_fp4_coset_into(coeffs: &[Fp4], coset_c: usize, buf: &mut [Fp4], tw_mont: &[u32]) {
+    let sub_len = buf.len();
+    assert!(coeffs.len() <= sub_len);
+    let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
+    if coset_c == 0 {
+        buf[..coeffs.len()].copy_from_slice(coeffs);
+    } else {
+        let alpha = Fp(KOALA_W).pow(coset_c as u64);
+        let chunk = (coeffs.len() + n_threads - 1) / n_threads;
+        thread::scope(|s| {
+            for (t, (d_ch, c_ch)) in buf[..coeffs.len()]
+                .chunks_mut(chunk)
+                .zip(coeffs.chunks(chunk))
+                .enumerate()
+            {
+                let start = (t * chunk) as u64;
+                s.spawn(move || {
+                    let mut a_pow = alpha.pow(start);
+                    for (d, &cv) in d_ch.iter_mut().zip(c_ch.iter()) {
+                        *d = cv.scale_fp(a_pow);
+                        a_pow *= alpha;
+                    }
+                });
+            }
+        });
     }
-    ntt_dif_fp4_bitrev_with_twiddles(buf, &twiddles);
+    if coeffs.len() < sub_len {
+        let rem = &mut buf[coeffs.len()..];
+        if rem.len() >= 16384 {
+            let chunk = (rem.len() + n_threads - 1) / n_threads;
+            thread::scope(|s| {
+                for ch in rem.chunks_mut(chunk) {
+                    s.spawn(move || ch.fill(Fp4::ZERO));
+                }
+            });
+        } else {
+            rem.fill(Fp4::ZERO);
+        }
+    }
+    ntt_dif_fp4_bitrev_with_twiddles(buf, tw_mont);
 }
 
 /// Multi-Coset KoalaBear Bit-Reversed NTT over `Fp4` (supports `domain_log2 <= 30`).
@@ -635,45 +831,122 @@ pub fn ntt_dif_fp4_multicoset(coeffs: &[Fp4], domain_log2: u32) -> Vec<Fp4> {
     assert!(coset_bits <= 6, "max 64 disjoint cosets in KoalaBear");
     let num_cosets = 1usize << coset_bits;
     let sub_len = 1usize << 24;
-    let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
-
-    // Precompute H_24 twiddles ONCE and share across all cosets!
-    let w24 = Fp::two_adic_root(24);
-    let mut twiddles = Vec::with_capacity(sub_len / 2);
-    let mut cur = Fp::ONE;
-    for _ in 0..(sub_len / 2) {
-        twiddles.push(cur);
-        cur *= w24;
-    }
-
+    let tw_mont = build_twiddles_mont(24);
     let mut out = vec![Fp4::ZERO; num_cosets * sub_len];
     for c in 0..num_cosets {
         let dst = &mut out[c * sub_len..(c + 1) * sub_len];
-        if c == 0 {
-            dst[..coeffs.len()].copy_from_slice(coeffs);
-        } else {
-            let alpha = Fp(KOALA_W).pow(c as u64);
-            let chunk = (coeffs.len() + n_threads - 1) / n_threads;
-            thread::scope(|s| {
-                for (t, (d_ch, c_ch)) in dst[..coeffs.len()]
-                    .chunks_mut(chunk)
-                    .zip(coeffs.chunks(chunk))
-                    .enumerate()
-                {
-                    let start = (t * chunk) as u64;
-                    s.spawn(move || {
-                        let mut a_pow = alpha.pow(start);
-                        for (d, &cv) in d_ch.iter_mut().zip(c_ch.iter()) {
-                            *d = cv.scale_fp(a_pow);
-                            a_pow *= alpha;
-                        }
-                    });
-                }
-            });
-        }
-        ntt_dif_fp4_bitrev_with_twiddles(dst, &twiddles);
+        ntt_dif_fp4_coset_into(coeffs, c, dst, &tw_mont);
     }
     out
+}
+
+/// Evaluate ONLY a single bit-reversed coset `leaf_idx` (size `2^fold_k`) of `coeffs` over `Fp`
+/// in `O(coeffs.len())` time without ever materializing the full `2^domain_log2` codeword in RAM!
+/// Bit-for-bit identical to `ntt_dif_fp_multicoset(coeffs, domain_log2)[leaf_idx*K..(leaf_idx+1)*K]`.
+pub fn eval_bitrev_coset_fp(
+    coeffs: &[Fp],
+    leaf_idx: usize,
+    domain_log2: u32,
+    fold_k: u32,
+) -> Vec<Fp> {
+    let coset_sz = 1usize << fold_k;
+    assert!(coeffs.len() % coset_sz == 0);
+    let (sub_log2, local_leaf, shift) = if domain_log2 <= 24 {
+        (domain_log2, leaf_idx, Fp::ONE)
+    } else {
+        let local_bits = 24 - fold_k;
+        let coset_c = leaf_idx >> local_bits;
+        let local_l = leaf_idx & ((1usize << local_bits) - 1);
+        (24u32, local_l, Fp(KOALA_W).pow(coset_c as u64))
+    };
+    let w_dom = Fp::two_adic_root(sub_log2);
+    let e0 = bit_reverse(local_leaf, sub_log2 - fold_k) as u64;
+    let x0 = shift * w_dom.pow(e0);
+    let y = x0.pow(coset_sz as u64);
+
+    let mut b = vec![Fp::ZERO; coset_sz];
+    #[cfg(target_arch = "aarch64")]
+    {
+        if coset_sz >= 4 {
+            use std::arch::aarch64::*;
+            let y_mont = (y * Fp(KOALA_R_MOD_P)).0;
+            unsafe {
+                let vp = vdupq_n_u32(KOALA_P);
+                let vmu = vdupq_n_u32(KOALA_MONT_MU);
+                let vy = vdupq_n_u32(y_mont);
+                let bp = b.as_mut_ptr() as *mut u32;
+                for chunk in coeffs.chunks_exact(coset_sz).rev() {
+                    let cp = chunk.as_ptr() as *const u32;
+                    let mut r = 0usize;
+                    while r + 4 <= coset_sz {
+                        let bv = vld1q_u32(bp.add(r));
+                        let cv = vld1q_u32(cp.add(r));
+                        let prod = neon_mont_mul(bv, vy, vp, vmu);
+                        vst1q_u32(bp.add(r), neon_add_mod(prod, cv, vp));
+                        r += 4;
+                    }
+                }
+            }
+        } else {
+            for chunk in coeffs.chunks_exact(coset_sz).rev() {
+                for r in 0..coset_sz {
+                    b[r] = b[r] * y + chunk[r];
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for chunk in coeffs.chunks_exact(coset_sz).rev() {
+        for r in 0..coset_sz {
+            b[r] = b[r] * y + chunk[r];
+        }
+    }
+
+    let mut xp = Fp::ONE;
+    for r in 0..coset_sz {
+        b[r] *= xp;
+        xp *= x0;
+    }
+    ntt_dif_fp_bitrev(&mut b);
+    b
+}
+
+/// Evaluate ONLY a single bit-reversed coset `leaf_idx` (size `2^fold_k`) of `coeffs` over `Fp4`
+/// in `O(coeffs.len())` time (zero `1 GB` full-codeword RAM allocation!).
+pub fn eval_bitrev_coset_fp4(
+    coeffs: &[Fp4],
+    leaf_idx: usize,
+    domain_log2: u32,
+    fold_k: u32,
+) -> Vec<Fp4> {
+    let coset_sz = 1usize << fold_k;
+    assert!(coeffs.len() % coset_sz == 0);
+    let (sub_log2, local_leaf, shift) = if domain_log2 <= 24 {
+        (domain_log2, leaf_idx, Fp::ONE)
+    } else {
+        let local_bits = 24 - fold_k;
+        let coset_c = leaf_idx >> local_bits;
+        let local_l = leaf_idx & ((1usize << local_bits) - 1);
+        (24u32, local_l, Fp(KOALA_W).pow(coset_c as u64))
+    };
+    let w_dom = Fp::two_adic_root(sub_log2);
+    let e0 = bit_reverse(local_leaf, sub_log2 - fold_k) as u64;
+    let x0 = shift * w_dom.pow(e0);
+    let y = x0.pow(coset_sz as u64);
+
+    let mut b = vec![Fp4::ZERO; coset_sz];
+    for chunk in coeffs.chunks_exact(coset_sz).rev() {
+        for r in 0..coset_sz {
+            b[r] = b[r].scale_fp(y) + chunk[r];
+        }
+    }
+    let mut xp = Fp::ONE;
+    for r in 0..coset_sz {
+        b[r] = b[r].scale_fp(xp);
+        xp *= x0;
+    }
+    ntt_dif_fp4_bitrev(&mut b);
+    b
 }
 
 /// Exact WHIR/FRI coset folding in bit-reversed order (single-coset `<= 2^24` AND multi-coset `2^25..2^30`)!

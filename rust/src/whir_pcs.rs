@@ -6,9 +6,9 @@
 //! - Complete binary serialization -> independent byte-level verifier -> 6 adversarial forgery tests!
 
 use crate::koala::{
-    fold_bitrev_coset, ntt_dif_fp4_bitrev, ntt_dif_fp4_multicoset, ntt_dif_fp_bitrev,
-    ntt_dif_fp_multicoset, pack_fp4_slice, pack_fp_slice, unpack_fp4_slice, unpack_fp_slice, Fp,
-    Fp4,
+    build_twiddles_mont, eval_bitrev_coset_fp, eval_bitrev_coset_fp4, fold_bitrev_coset,
+    ntt_dif_fp4_bitrev, ntt_dif_fp4_coset_into, ntt_dif_fp_bitrev, ntt_dif_fp_coset_into,
+    pack_fp4_slice, pack_fp_slice, unpack_fp4_slice, unpack_fp_slice, Fp, Fp4,
 };
 use crate::octopus_merkle::{hash_leaf_hw, verify_octopus, OctopusMerkleTree};
 use crate::transcript::Transcript;
@@ -228,6 +228,170 @@ fn run_sumcheck_rounds(
     alphas
 }
 
+/// Streaming Multi-Coset Base-Field (`Fp`) WHIR Commitment:
+/// evaluates and hashes one `<= 2^24` coset (`64 MB`) at a time instead of materializing
+/// a full `2^27` (`537 MB`) codeword buffer, dropping the NTT buffer before Merkle construction!
+fn commit_fp_multicoset_streaming(
+    coeffs: &[Fp],
+    domain_log2: u32,
+    fold_k: u32,
+    digest_bytes: usize,
+) -> OctopusMerkleTree {
+    let coset_sz = 1usize << fold_k;
+    let total_leaves = 1usize << (domain_log2 - fold_k);
+    let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
+
+    let (sub_log2, num_cosets) = if domain_log2 <= 24 {
+        (domain_log2, 1usize)
+    } else {
+        let cb = domain_log2 - 24;
+        assert!(cb <= 6, "max 64 disjoint cosets in KoalaBear");
+        (24u32, 1usize << cb)
+    };
+    let sub_len = 1usize << sub_log2;
+    let leaves_per_coset = sub_len / coset_sz;
+    let tw_mont = build_twiddles_mont(sub_log2);
+    let mut buf = vec![Fp::ZERO; sub_len];
+    let mut leaf_hashes = vec![[0u8; 32]; total_leaves];
+
+    for c in 0..num_cosets {
+        ntt_dif_fp_coset_into(coeffs, c, &mut buf, &tw_mont);
+        let h_slice = &mut leaf_hashes[c * leaves_per_coset..(c + 1) * leaves_per_coset];
+        let chunk_sz = (leaves_per_coset + n_threads - 1) / n_threads;
+        let buf_ref = &buf;
+        thread::scope(|s| {
+            for (t_idx, h_chunk) in h_slice.chunks_mut(chunk_sz).enumerate() {
+                let start = t_idx * chunk_sz;
+                s.spawn(move || {
+                    let mut packed = Vec::with_capacity((coset_sz * 31 + 7) / 8);
+                    for (off, dst) in h_chunk.iter_mut().enumerate() {
+                        let local_i = start + off;
+                        packed.clear();
+                        pack_fp_slice(
+                            &buf_ref[local_i * coset_sz..(local_i + 1) * coset_sz],
+                            &mut packed,
+                        );
+                        *dst = hash_leaf_hw(0x01, &packed);
+                    }
+                });
+            }
+        });
+    }
+    drop(buf);
+    drop(tw_mont);
+    OctopusMerkleTree::from_leaf_hashes(leaf_hashes, digest_bytes)
+}
+
+/// Streaming Multi-Coset Extension-Field (`Fp4`) WHIR Commitment:
+/// evaluates and hashes one `<= 2^24` coset (`256 MB`) at a time instead of materializing
+/// a full `2^26` (`1.07 GB`) `Fp4` codeword buffer!
+fn commit_fp4_multicoset_streaming(
+    coeffs: &[Fp4],
+    domain_log2: u32,
+    fold_k: u32,
+    digest_bytes: usize,
+) -> OctopusMerkleTree {
+    let coset_sz = 1usize << fold_k;
+    let total_leaves = 1usize << (domain_log2 - fold_k);
+    let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
+
+    let (sub_log2, num_cosets) = if domain_log2 <= 24 {
+        (domain_log2, 1usize)
+    } else {
+        let cb = domain_log2 - 24;
+        assert!(cb <= 6, "max 64 disjoint cosets in KoalaBear");
+        (24u32, 1usize << cb)
+    };
+    let sub_len = 1usize << sub_log2;
+    let leaves_per_coset = sub_len / coset_sz;
+    let tw_mont = build_twiddles_mont(sub_log2);
+    let mut buf = vec![Fp4::ZERO; sub_len];
+    let mut leaf_hashes = vec![[0u8; 32]; total_leaves];
+
+    for c in 0..num_cosets {
+        ntt_dif_fp4_coset_into(coeffs, c, &mut buf, &tw_mont);
+        let h_slice = &mut leaf_hashes[c * leaves_per_coset..(c + 1) * leaves_per_coset];
+        let chunk_sz = (leaves_per_coset + n_threads - 1) / n_threads;
+        let buf_ref = &buf;
+        thread::scope(|s| {
+            for (t_idx, h_chunk) in h_slice.chunks_mut(chunk_sz).enumerate() {
+                let start = t_idx * chunk_sz;
+                s.spawn(move || {
+                    let mut packed = Vec::with_capacity((coset_sz * 4 * 31 + 7) / 8);
+                    for (off, dst) in h_chunk.iter_mut().enumerate() {
+                        let local_i = start + off;
+                        packed.clear();
+                        pack_fp4_slice(
+                            &buf_ref[local_i * coset_sz..(local_i + 1) * coset_sz],
+                            &mut packed,
+                        );
+                        *dst = hash_leaf_hw(0x02, &packed);
+                    }
+                });
+            }
+        });
+    }
+    drop(buf);
+    drop(tw_mont);
+    OctopusMerkleTree::from_leaf_hashes(leaf_hashes, digest_bytes)
+}
+
+/// Parallel on-demand evaluation of ONLY the `<= 30` queried Round-0 `Fp` cosets directly from `coeffs`.
+fn eval_queried_cosets_fp(
+    coeffs: &[Fp],
+    sorted_idx: &[usize],
+    domain_log2: u32,
+    fold_k: u32,
+) -> Vec<Vec<Fp>> {
+    if sorted_idx.len() <= 2 || coeffs.len() < 32768 {
+        return sorted_idx
+            .iter()
+            .map(|&idx| eval_bitrev_coset_fp(coeffs, idx, domain_log2, fold_k))
+            .collect();
+    }
+    let mut out = vec![Vec::new(); sorted_idx.len()];
+    let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8).min(sorted_idx.len());
+    let chunk = (sorted_idx.len() + n_threads - 1) / n_threads;
+    thread::scope(|s| {
+        for (idx_ch, out_ch) in sorted_idx.chunks(chunk).zip(out.chunks_mut(chunk)) {
+            s.spawn(move || {
+                for (&idx, dst) in idx_ch.iter().zip(out_ch.iter_mut()) {
+                    *dst = eval_bitrev_coset_fp(coeffs, idx, domain_log2, fold_k);
+                }
+            });
+        }
+    });
+    out
+}
+
+/// On-demand evaluation of ONLY the `<= 19` queried Round 1+ `Fp4` cosets directly from `coeffs`.
+fn eval_queried_cosets_fp4(
+    coeffs: &[Fp4],
+    sorted_idx: &[usize],
+    domain_log2: u32,
+    fold_k: u32,
+) -> Vec<Vec<Fp4>> {
+    if sorted_idx.len() <= 2 || coeffs.len() < 4096 {
+        return sorted_idx
+            .iter()
+            .map(|&idx| eval_bitrev_coset_fp4(coeffs, idx, domain_log2, fold_k))
+            .collect();
+    }
+    let mut out = vec![Vec::new(); sorted_idx.len()];
+    let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8).min(sorted_idx.len());
+    let chunk = (sorted_idx.len() + n_threads - 1) / n_threads;
+    thread::scope(|s| {
+        for (idx_ch, out_ch) in sorted_idx.chunks(chunk).zip(out.chunks_mut(chunk)) {
+            s.spawn(move || {
+                for (&idx, dst) in idx_ch.iter().zip(out_ch.iter_mut()) {
+                    *dst = eval_bitrev_coset_fp4(coeffs, idx, domain_log2, fold_k);
+                }
+            });
+        }
+    });
+    out
+}
+
 /// Parallel 18-core leaf hashing + Octopus Merkle tree construction for base-field (`Fp`) cosets.
 fn commit_fp_codeword(
     evals_br: &[Fp],
@@ -351,18 +515,17 @@ impl<'a> ProofReader<'a> {
 // REAL WHIR PROVER & INDEPENDENT VERIFIER
 // ============================================================================
 
-/// Commit to a base-field multilinear witness polynomial `coeffs` (`len = 2^cfg.num_vars`).
-/// Supports both single-coset (`<= 2^24`) and multi-coset (`2^25..2^26`) KoalaBear domains!
+/// Commit to a base-field multilinear witness polynomial `coeffs` (`len = 2^cfg.num_vars`)
+/// using **streaming multi-coset evaluation** (`64 MB` peak NTT buffer instead of `537 MB`!).
 pub fn whir_commit(
     cfg: &WhirConfig,
     coeffs: &[Fp],
-) -> (Vec<Fp>, OctopusMerkleTree, [u8; 32]) {
+) -> (OctopusMerkleTree, [u8; 32]) {
     assert_eq!(coeffs.len(), 1usize << cfg.num_vars);
     let domain_log2 = cfg.num_vars + cfg.inv_rate_log2s[0];
-    let evals_br = ntt_dif_fp_multicoset(coeffs, domain_log2);
-    let tree0 = commit_fp_codeword(&evals_br, cfg.fold_ks[0], cfg.digest_bytes);
+    let tree0 = commit_fp_multicoset_streaming(coeffs, domain_log2, cfg.fold_ks[0], cfg.digest_bytes);
     let root0 = tree0.root();
-    (evals_br, tree0, root0)
+    (tree0, root0)
 }
 
 /// Absorb complete `WhirConfig` parameters into the Fiat-Shamir transcript so no schedule
@@ -404,24 +567,22 @@ pub fn whir_prove(
     cfg: &WhirConfig,
     journal: &[u8],
     coeffs0: &[Fp],
-    evals0_br: &[Fp],
     tree0: &OctopusMerkleTree,
     z: &[Fp4],
     claimed_v: Fp4,
 ) -> (Vec<u8>, WhirBenchResult) {
     let mut tr = Transcript::new(b"bip32-pq-zkp:whir-pcs:v2");
     tr.absorb_bytes(0x01, journal);
-    whir_prove_chained(cfg, &mut tr, coeffs0, evals0_br, tree0, z, claimed_v, None)
+    whir_prove_chained(cfg, &mut tr, coeffs0, tree0, z, claimed_v, None)
 }
 
-/// Chained-transcript WHIR Prover supporting an optional batched sparse linear claim
-/// `extra_sparse = Some((terms, claimed_val))` (used to verify CFS17 Sumcheck-3 ZK mask openings
-/// inside the exact same WHIR proof with ZERO extra Merkle trees or leaves!).
+/// Chained-transcript WHIR Prover supporting streaming zero-bloat commitments AND an optional
+/// batched sparse linear claim `extra_sparse = Some((terms, claimed_val))` (used to verify
+/// CFS17 Sumcheck-3 ZK mask openings inside the exact same WHIR proof!).
 pub fn whir_prove_chained(
     cfg: &WhirConfig,
     tr: &mut Transcript,
     coeffs0: &[Fp],
-    evals0_br: &[Fp],
     tree0: &OctopusMerkleTree,
     z: &[Fp4],
     claimed_v: Fp4,
@@ -462,13 +623,14 @@ pub fn whir_prove_chained(
     }
     let mut cur_vars = cfg.num_vars;
 
-    // Track previous round's committed codeword + Merkle tree for STIR opening
+    // Track previous round's compact polynomial coefficients + Merkle tree for STIR opening
+    // (holds ONLY `coeffs` = 4 MB / 256 KB / 16 KB instead of `537 MB` / `1.07 GB` codewords!)
     enum PrevCodeword<'a> {
-        BaseFp(&'a [Fp], &'a OctopusMerkleTree, u32, u32), // (evals, tree, domain_log2, fold_k)
+        BaseFp(&'a [Fp], &'a OctopusMerkleTree, u32, u32), // (coeffs, tree, domain_log2, fold_k)
         ExtFp4(Vec<Fp4>, OctopusMerkleTree, u32, u32),
     }
     let mut prev_cw = PrevCodeword::BaseFp(
-        evals0_br,
+        coeffs0,
         tree0,
         cfg.num_vars + cfg.inv_rate_log2s[0],
         cfg.fold_ks[0],
@@ -493,11 +655,11 @@ pub fn whir_prove_chained(
         alphas
     };
 
-    // Intermediate folding rounds `r = 1 .. num_rounds` (commits to new folded codeword, opens `prev_cw`!)
+    // Intermediate folding rounds `r = 1 .. num_rounds` (streaming commit to folded codeword, opens `prev_cw`!)
     for r in 1..num_rounds {
         let domain_log2_r = cur_vars + cfg.inv_rate_log2s[r];
-        let evals_r = ntt_dif_fp4_multicoset(&cur_coeffs, domain_log2_r);
-        let tree_r = commit_fp4_codeword(&evals_r, cfg.fold_ks[r], cfg.digest_bytes);
+        let coeffs_r_saved = cur_coeffs.clone();
+        let tree_r = commit_fp4_multicoset_streaming(&cur_coeffs, domain_log2_r, cfg.fold_ks[r], cfg.digest_bytes);
         let root_r = tree_r.root();
 
         // Commit root_r
@@ -525,19 +687,19 @@ pub fn whir_prove_chained(
         sumcheck_ood_bytes_total += w_out.buf.len() - before_meta;
 
         let (shift_pts, shift_vals) = match &prev_cw {
-            PrevCodeword::BaseFp(evals_p, tree_p, dom_p, k_p) => {
+            PrevCodeword::BaseFp(coeffs_p, tree_p, dom_p, k_p) => {
                 let raw_idx = tr.challenge_indices(cfg.queries[r - 1], tree_p.height);
                 let (sorted_idx, sib_bytes, n_sib) = tree_p.open_octopus(&raw_idx);
                 unique_queries_per_round.push(sorted_idx.len());
                 siblings_per_round.push(n_sib);
 
                 let coset_sz = 1usize << *k_p;
+                let queried_leaves = eval_queried_cosets_fp(coeffs_p, &sorted_idx, *dom_p, *k_p);
                 let before_l = w_out.buf.len();
                 let mut all_leaf_elems = Vec::with_capacity(sorted_idx.len() * coset_sz);
                 let mut s_pts = Vec::with_capacity(sorted_idx.len());
                 let mut s_vals = Vec::with_capacity(sorted_idx.len());
-                for &idx in &sorted_idx {
-                    let slice = &evals_p[idx * coset_sz..(idx + 1) * coset_sz];
+                for (&idx, slice) in sorted_idx.iter().zip(queried_leaves.iter()) {
                     all_leaf_elems.extend_from_slice(slice);
                     let as_fp4: Vec<Fp4> = slice.iter().map(|&x| Fp4::from_fp(x)).collect();
                     let (folded_val, y_pt) = fold_bitrev_coset(&as_fp4, idx, *dom_p, &prev_alphas);
@@ -553,19 +715,19 @@ pub fn whir_prove_chained(
                 merkle_bytes_total += w_out.buf.len() - before_m;
                 (s_pts, s_vals)
             }
-            PrevCodeword::ExtFp4(evals_p, tree_p, dom_p, k_p) => {
+            PrevCodeword::ExtFp4(coeffs_p, tree_p, dom_p, k_p) => {
                 let raw_idx = tr.challenge_indices(cfg.queries[r - 1], tree_p.height);
                 let (sorted_idx, sib_bytes, n_sib) = tree_p.open_octopus(&raw_idx);
                 unique_queries_per_round.push(sorted_idx.len());
                 siblings_per_round.push(n_sib);
 
                 let coset_sz = 1usize << *k_p;
+                let queried_leaves = eval_queried_cosets_fp4(coeffs_p, &sorted_idx, *dom_p, *k_p);
                 let before_l = w_out.buf.len();
                 let mut all_leaf_elems = Vec::with_capacity(sorted_idx.len() * coset_sz);
                 let mut s_pts = Vec::with_capacity(sorted_idx.len());
                 let mut s_vals = Vec::with_capacity(sorted_idx.len());
-                for &idx in &sorted_idx {
-                    let slice = &evals_p[idx * coset_sz..(idx + 1) * coset_sz];
+                for (&idx, slice) in sorted_idx.iter().zip(queried_leaves.iter()) {
                     all_leaf_elems.extend_from_slice(slice);
                     let (folded_val, y_pt) = fold_bitrev_coset(slice, idx, *dom_p, &prev_alphas);
                     s_pts.push(Fp4::from_fp(y_pt));
@@ -612,7 +774,7 @@ pub fn whir_prove_chained(
         sumcheck_ood_bytes_total += w_out.buf.len() - before_sc;
         cur_vars -= cfg.fold_ks[r];
 
-        prev_cw = PrevCodeword::ExtFp4(evals_r, tree_r, domain_log2_r, cfg.fold_ks[r]);
+        prev_cw = PrevCodeword::ExtFp4(coeffs_r_saved, tree_r, domain_log2_r, cfg.fold_ks[r]);
     }
 
     // Final Round: send final small polynomial `cur_coeffs` directly in the clear!
@@ -630,16 +792,17 @@ pub fn whir_prove_chained(
     sumcheck_ood_bytes_total += w_out.buf.len() - before_fp_pow;
 
     match &prev_cw {
-        PrevCodeword::BaseFp(evals_p, tree_p, _dom_p, k_p) => {
+        PrevCodeword::BaseFp(coeffs_p, tree_p, dom_p, k_p) => {
             let raw_idx = tr.challenge_indices(cfg.queries[num_rounds - 1], tree_p.height);
             let (sorted_idx, sib_bytes, n_sib) = tree_p.open_octopus(&raw_idx);
             unique_queries_per_round.push(sorted_idx.len());
             siblings_per_round.push(n_sib);
             let coset_sz = 1usize << *k_p;
+            let queried_leaves = eval_queried_cosets_fp(coeffs_p, &sorted_idx, *dom_p, *k_p);
             let before_l = w_out.buf.len();
             let mut all_leaf_elems = Vec::with_capacity(sorted_idx.len() * coset_sz);
-            for &idx in &sorted_idx {
-                all_leaf_elems.extend_from_slice(&evals_p[idx * coset_sz..(idx + 1) * coset_sz]);
+            for slice in &queried_leaves {
+                all_leaf_elems.extend_from_slice(slice);
             }
             w_out.push_fp(&all_leaf_elems);
             leaf_bytes_total += w_out.buf.len() - before_l;
@@ -648,16 +811,17 @@ pub fn whir_prove_chained(
             w_out.push_bytes(&sib_bytes);
             merkle_bytes_total += w_out.buf.len() - before_m;
         }
-        PrevCodeword::ExtFp4(evals_p, tree_p, _dom_p, k_p) => {
+        PrevCodeword::ExtFp4(coeffs_p, tree_p, dom_p, k_p) => {
             let raw_idx = tr.challenge_indices(cfg.queries[num_rounds - 1], tree_p.height);
             let (sorted_idx, sib_bytes, n_sib) = tree_p.open_octopus(&raw_idx);
             unique_queries_per_round.push(sorted_idx.len());
             siblings_per_round.push(n_sib);
             let coset_sz = 1usize << *k_p;
+            let queried_leaves = eval_queried_cosets_fp4(coeffs_p, &sorted_idx, *dom_p, *k_p);
             let before_l = w_out.buf.len();
             let mut all_leaf_elems = Vec::with_capacity(sorted_idx.len() * coset_sz);
-            for &idx in &sorted_idx {
-                all_leaf_elems.extend_from_slice(&evals_p[idx * coset_sz..(idx + 1) * coset_sz]);
+            for slice in &queried_leaves {
+                all_leaf_elems.extend_from_slice(slice);
             }
             w_out.push_fp4(&all_leaf_elems);
             leaf_bytes_total += w_out.buf.len() - before_l;
@@ -1604,10 +1768,10 @@ pub fn run_real_whir_configs(
     let mut results = Vec::with_capacity(configs.len());
     for (idx, cfg) in configs.iter().enumerate() {
         let t_c = Instant::now();
-        let (evals0, tree0, root0) = whir_commit(cfg, witness_fp);
+        let (tree0, root0) = whir_commit(cfg, witness_fp);
         let commit_ms = t_c.elapsed().as_secs_f64() * 1000.0;
 
-        let (proof, mut res) = whir_prove(cfg, journal_72, witness_fp, &evals0, &tree0, &z, claimed_v);
+        let (proof, mut res) = whir_prove(cfg, journal_72, witness_fp, &tree0, &z, claimed_v);
         res.commit_ms = commit_ms;
 
         let t_v = Instant::now();

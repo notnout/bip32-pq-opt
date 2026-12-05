@@ -471,6 +471,52 @@ pub fn run_full_bip86_e2e_benchmark(
         "Claim v2 MUST reject forged BIP-341 sighash!"
     );
 
+    // 128-case untrusted proof-decoder fuzz battery: truncated, empty, oversized, and random-corrupted
+    // proof blobs MUST all cleanly return `Err` without panicking!
+    assert!(spartan_whir_verify(&verifier_cs, &journal_72, &pub_inputs, &cfg_pq, &[]).is_err());
+    let mut fstate: u64 = 0xD1B5_4A32_D192_ED03;
+    for case in 0..128usize {
+        fstate = fstate.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let bad = match case % 4 {
+            0 => {
+                // Prefix truncation at pseudo-random byte boundary
+                let len = (fstate as usize) % proof_pq.len();
+                proof_pq[..len].to_vec()
+            }
+            1 => {
+                // Flip 1-4 bytes at pseudo-random offsets
+                let mut m = proof_pq.clone();
+                for j in 0..4 {
+                    let p = ((fstate >> (12 * j)) as usize) % m.len();
+                    m[p] ^= 1u8 << ((j * 2) & 7);
+                }
+                m
+            }
+            2 => {
+                // Append trailing garbage bytes
+                let mut m = proof_pq.clone();
+                m.extend_from_slice(&fstate.to_le_bytes()[..1 + (case % 8)]);
+                m
+            }
+            _ => {
+                // Pure pseudo-random garbage buffer of varying size
+                let len = 1 + ((fstate as usize) % 2048);
+                let mut m = vec![0u8; len];
+                let mut x = fstate;
+                for b in &mut m {
+                    x = x.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+                    *b = (x >> 56) as u8;
+                }
+                m
+            }
+        };
+        assert!(
+            spartan_whir_verify(&verifier_cs, &journal_72, &pub_inputs, &cfg_pq, &bad).is_err(),
+            "Fuzz case {} unexpectedly accepted!",
+            case
+        );
+    }
+
     FullBip86E2EResult {
         st_pq100,
         cand_pq100,

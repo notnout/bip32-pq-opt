@@ -11,6 +11,7 @@ use crate::bip86_full_circuit::{
     build_full_bip86_r1cs_with_binding, build_verifier_bip86_circuit_structure, SpendBindingV2,
 };
 use crate::koala::Fp;
+use crate::rng::{zeroize_bytes, zeroize_fp};
 use crate::secp256k1::WindowedGTable8;
 use crate::spartan_whir::{
     auto_whir_single_config, spartan_whir_prove, spartan_whir_verify, zk_required_log_w,
@@ -579,7 +580,7 @@ pub fn run_prove_cmd(args: &[String], g_table: &WindowedGTable8, hw_mhps: f64) {
         eprintln!("error: --seed <hex> is required (16 to 64 bytes hex)");
         process::exit(2);
     });
-    let seed = parse_hex(&seed_hex).unwrap_or_else(|e| {
+    let mut seed = parse_hex(&seed_hex).unwrap_or_else(|e| {
         eprintln!("error parsing --seed: {}", e);
         process::exit(2);
     });
@@ -623,8 +624,11 @@ pub fn run_prove_cmd(args: &[String], g_table: &WindowedGTable8, hw_mhps: f64) {
     });
 
     let t_total = Instant::now();
-    let (cs, journal, pub_inputs) =
+    let seed_len = seed.len();
+    let (mut cs, journal, pub_inputs) =
         build_full_bip86_r1cs_with_binding(&seed, &path, spend_v2.as_ref(), g_table);
+    // Zeroize raw private seed bytes as soon as the R1CS witness is populated!
+    zeroize_bytes(&mut seed);
     let log_w = zk_required_log_w(&cs);
 
     // FULL PoW ALWAYS in CLI prove mode!
@@ -640,8 +644,10 @@ pub fn run_prove_cmd(args: &[String], g_table: &WindowedGTable8, hw_mhps: f64) {
         None,
     );
     let (proof, st) = spartan_whir_prove(&cs, &journal, &cfg);
+    // Zeroize private R1CS witness vector immediately after proof generation!
+    zeroize_fp(&mut cs.z);
 
-    // Self-check before writing artifacts
+    // Self-check before writing artifacts (witness-oblivious: cs.z is already wiped!)
     spartan_whir_verify(&cs, &journal, &pub_inputs, &cfg, &proof)
         .expect("internal error: generated proof failed self-verification");
 
@@ -651,7 +657,7 @@ pub fn run_prove_cmd(args: &[String], g_table: &WindowedGTable8, hw_mhps: f64) {
         profile,
         claim_version,
         claim_flags,
-        seed.len(),
+        seed_len,
         &journal,
         spend_v2.as_ref(),
         proof.len(),
@@ -841,6 +847,64 @@ pub fn run_verify_cmd(args: &[String], g_table: &WindowedGTable8) {
         Err(msg) => {
             eprintln!("VERIFY FAIL: {}", msg);
             process::exit(1);
+        }
+    }
+}
+
+/// Deterministic 128-case untrusted-input fuzz battery for the RFC-8259 JSON parser:
+/// guarantees malformed, truncated, deeply nested, duplicate-key, and binary inputs
+/// are cleanly rejected with `Err` and NEVER panic.
+pub fn run_json_parser_fuzz_selftest() {
+    let corpus: &[&str] = &[
+        "", " ", "null", "true", "false", "[]", "123", "\"str\"", "{", "}", "{{}}",
+        "{\"a\":1,\"a\":2}", "{\"a\":1}{}", "{\"a\":1,}", "{\"a\":}", "{\"a\":\"\\u12\"}",
+        "{\"a\":\"\\x00\"}", "{\"a\":\"unterminated", "{\"a\":01}", "{\"a\":-}", "{\"a\":1.}",
+        "{\"a\":1e}", "{\"a\":1e+}", "{\"a\":\x01}", "[1,2,]", "{\"k\":true} trailing",
+    ];
+    for &bad in corpus {
+        assert!(
+            JsonParser::parse_root_object(bad).is_err(),
+            "JSON parser must reject malformed input: {:?}",
+            bad
+        );
+    }
+    // Excessive nesting depth (> 32) must be rejected without stack overflow
+    let deep = format!("{}{}", "[".repeat(64), "]".repeat(64));
+    assert!(JsonParser::parse_root_object(&deep).is_err());
+    let deep_obj = format!("{}1{}", "{\"a\":".repeat(48), "}".repeat(48));
+    assert!(JsonParser::parse_root_object(&deep_obj).is_err());
+
+    // 100 deterministic pseudo-random byte-mutated JSON strings
+    let valid = "{\"claim_version\":1,\"whir_queries\":[26,15,13],\"taproot_output_key\":\"aa\"}";
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for case in 0..100usize {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut bytes = valid.as_bytes().to_vec();
+        match case % 4 {
+            0 => {
+                // Truncate at pseudo-random offset
+                let cut = (state as usize) % bytes.len();
+                bytes.truncate(cut);
+            }
+            1 => {
+                // Corrupt 1-3 bytes with arbitrary ASCII
+                for k in 0..3 {
+                    let pos = ((state >> (8 * k)) as usize) % bytes.len();
+                    bytes[pos] = ((state >> (24 + 8 * k)) as u8) & 0x7F;
+                }
+            }
+            2 => {
+                // Duplicate a key
+                bytes.pop();
+                bytes.extend_from_slice(b",\"claim_version\":2}");
+            }
+            _ => {
+                // Append trailing garbage
+                bytes.extend_from_slice(b" garbage");
+            }
+        }
+        if let Ok(s) = std::str::from_utf8(&bytes) {
+            let _ = JsonParser::parse_root_object(s); // Must never panic!
         }
     }
 }

@@ -1,18 +1,72 @@
-//! Zero-Dependency Cryptographically Secure PRNG seeded from OS entropy (`/dev/urandom`)!
+//! Zero-Dependency Cryptographically Secure PRNG seeded from OS entropy
+//! (`/dev/urandom` on Unix/macOS, `BCryptGenRandom` on Windows) + volatile secret zeroization!
 //!
 //! Uses 256 bits of fresh OS entropy per prover invocation to key a hardware-accelerated
-//! SHA-256 CTR-DRBG, generating unbiased KoalaBear `Fp` and `Fp4` blinding values.
+//! SHA-256 CTR-DRBG, generating unbiased KoalaBear `Fp` and `Fp4` blinding values, and
+//! wipes all key/buffer material via `write_volatile` + `SeqCst` fence on `Drop`.
 
 use crate::koala::{Fp, Fp4, KOALA_P};
 use crate::sha_hw::sha256_compress_fast;
-use std::fs::File;
-use std::io::Read;
+use std::ptr::write_volatile;
+use std::sync::atomic::{compiler_fence, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SHA256_IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
+
+/// Securely wipe a byte slice using volatile writes + a compiler memory barrier so the
+/// optimizer cannot elide dead-store zeroization of private seeds or keys.
+#[inline(never)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { write_volatile(b, 0u8) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Securely wipe a slice of KoalaBear `Fp` witness/polynomial elements using volatile writes.
+#[inline(never)]
+pub fn zeroize_fp(buf: &mut [Fp]) {
+    for x in buf.iter_mut() {
+        unsafe { write_volatile(&mut x.0, 0u32) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[cfg(not(windows))]
+fn fill_os_entropy(dst: &mut [u8; 32]) {
+    use std::fs::File;
+    use std::io::Read;
+    let mut f = File::open("/dev/urandom")
+        .expect("OS CSPRNG (/dev/urandom) is required for zero-knowledge blinding");
+    f.read_exact(dst)
+        .expect("failed to read 32 bytes from /dev/urandom");
+}
+
+#[cfg(windows)]
+fn fill_os_entropy(dst: &mut [u8; 32]) {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            hAlgorithm: *mut core::ffi::c_void,
+            pbBuffer: *mut u8,
+            cbBuffer: u32,
+            dwFlags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe {
+        BCryptGenRandom(
+            core::ptr::null_mut(),
+            dst.as_mut_ptr(),
+            dst.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    assert_eq!(status, 0, "BCryptGenRandom failed with NTSTATUS {}", status);
+}
 
 pub struct ZkRng {
     key: [u8; 32],
@@ -21,14 +75,20 @@ pub struct ZkRng {
     pos: usize,
 }
 
+impl Drop for ZkRng {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.key);
+        zeroize_bytes(&mut self.buf);
+        unsafe { write_volatile(&mut self.counter, 0u64) };
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
 impl ZkRng {
-    /// Seed a fresh CSPRNG from 32 bytes of OS entropy (`/dev/urandom`).
+    /// Seed a fresh CSPRNG from 32 bytes of OS entropy.
     pub fn from_os_entropy() -> Self {
         let mut key = [0u8; 32];
-        let mut f = File::open("/dev/urandom")
-            .expect("OS CSPRNG (/dev/urandom) is required for zero-knowledge blinding");
-        f.read_exact(&mut key)
-            .expect("failed to read 32 bytes from /dev/urandom");
+        fill_os_entropy(&mut key);
         // Mix high-resolution wall-clock nonce as defense-in-depth (never replaces OS entropy!)
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

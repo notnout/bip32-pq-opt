@@ -155,8 +155,10 @@ fn main() {
     let (hw_mhps, hw_cached) = load_or_bench_hw_sha256(force_hw_bench);
     let hw_ms = t_hw.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. Verify canonical SOTA & BIP-86 vectors
+    // 3. Verify canonical SOTA & BIP-86 vectors + Merkle IV & JSON parser fuzz battery
     let t1 = Instant::now();
+    octopus_merkle::verify_merkle_node_iv();
+    cli::run_json_parser_fuzz_selftest();
     if full_vectors {
         assert!(bip32::verify_official_bip86_vectors(&g_table));
     } else {

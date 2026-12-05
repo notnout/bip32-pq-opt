@@ -29,8 +29,10 @@ pub struct ShaTableIds {
     pub id_sha512_a: u32,
     pub id_sha512_e: u32,
     pub id_sha512_w_s0: u32,
+    pub id_sha512_w_s0_b0: u32,
     pub id_sha512_w_s1: u32,
     pub id_sha512_w_both: u32,
+    pub id_sha512_w_both_b0: u32,
     pub id_sha256_all: u32,
 }
 
@@ -137,9 +139,16 @@ pub fn register_sha_tables(cs: &mut ConstraintSystem, id_byte: u32) -> ShaTableI
     let id_hmac_xor = cs.tables.len() as u32;
     cs.add_table(LookupTable::new(id_hmac_xor, "T_hmac_xor", hmac_rows));
 
-    // 5. T_sha512_a (256 rows): [b, sp, hi2, hi4, hi7]
+    // 5. T_sha512_a (256 rows): [b, sp, hi4, h27 = hi2 + hi7] (fused S0 column saves 14,080 witness vars!)
     let rows_a: Vec<Vec<Fp>> = (0u32..256)
-        .map(|b| vec![Fp::new(b), Fp::new(sp8_u32(b)), Fp::new(sp_hi(b, 2)), Fp::new(sp_hi(b, 4)), Fp::new(sp_hi(b, 7))])
+        .map(|b| {
+            vec![
+                Fp::new(b),
+                Fp::new(sp8_u32(b)),
+                Fp::new(sp_hi(b, 4)),
+                Fp::new(sp_hi(b, 2) + sp_hi(b, 7)),
+            ]
+        })
         .collect();
     let id_sha512_a = cs.tables.len() as u32;
     cs.add_table(LookupTable::new(id_sha512_a, "T_sha512_a", rows_a));
@@ -151,12 +160,19 @@ pub fn register_sha_tables(cs: &mut ConstraintSystem, id_byte: u32) -> ShaTableI
     let id_sha512_e = cs.tables.len() as u32;
     cs.add_table(LookupTable::new(id_sha512_e, "T_sha512_e", rows_e));
 
-    // 7. T_sha512_w_s0 (256 rows): [b, sp, hi1, hi7] (for W[1..14] — only used in s0!)
+    // 7a. T_sha512_w_s0 (256 rows): [b, sp, h17 = hi1 + hi7] (bytes 1..7 of W[1..14], fused s0 column!)
     let rows_w_s0: Vec<Vec<Fp>> = (0u32..256)
-        .map(|b| vec![Fp::new(b), Fp::new(sp8_u32(b)), Fp::new(sp_hi(b, 1)), Fp::new(sp_hi(b, 7))])
+        .map(|b| vec![Fp::new(b), Fp::new(sp8_u32(b)), Fp::new(sp_hi(b, 1) + sp_hi(b, 7))])
         .collect();
     let id_sha512_w_s0 = cs.tables.len() as u32;
     cs.add_table(LookupTable::new(id_sha512_w_s0, "T_sha512_w_s0", rows_w_s0));
+
+    // 7b. T_sha512_w_s0_b0 (256 rows): [b, sp, hi1, hi7] (byte 0 only of W[1..14])
+    let rows_w_s0_b0: Vec<Vec<Fp>> = (0u32..256)
+        .map(|b| vec![Fp::new(b), Fp::new(sp8_u32(b)), Fp::new(sp_hi(b, 1)), Fp::new(sp_hi(b, 7))])
+        .collect();
+    let id_sha512_w_s0_b0 = cs.tables.len() as u32;
+    cs.add_table(LookupTable::new(id_sha512_w_s0_b0, "T_sha512_w_s0_b0", rows_w_s0_b0));
 
     // 8. T_sha512_w_s1 (256 rows): [b, sp, hi3, hi5, hi6] (for W[65..78] — only used in s1!)
     let rows_w_s1: Vec<Vec<Fp>> = (0u32..256)
@@ -165,8 +181,21 @@ pub fn register_sha_tables(cs: &mut ConstraintSystem, id_byte: u32) -> ShaTableI
     let id_sha512_w_s1 = cs.tables.len() as u32;
     cs.add_table(LookupTable::new(id_sha512_w_s1, "T_sha512_w_s1", rows_w_s1));
 
-    // 9. T_sha512_w_both (256 rows): [b, sp, hi1, hi3, hi5, hi6, hi7] (for W[14..65])
+    // 9a. T_sha512_w_both (256 rows): [b, sp, h17 = hi1 + hi7, hi3, hi5, hi6] (bytes 1..7 of W[14..65]!)
     let rows_w_both: Vec<Vec<Fp>> = (0u32..256)
+        .map(|b| {
+            vec![
+                Fp::new(b), Fp::new(sp8_u32(b)),
+                Fp::new(sp_hi(b, 1) + sp_hi(b, 7)),
+                Fp::new(sp_hi(b, 3)), Fp::new(sp_hi(b, 5)), Fp::new(sp_hi(b, 6)),
+            ]
+        })
+        .collect();
+    let id_sha512_w_both = cs.tables.len() as u32;
+    cs.add_table(LookupTable::new(id_sha512_w_both, "T_sha512_w_both", rows_w_both));
+
+    // 9b. T_sha512_w_both_b0 (256 rows): [b, sp, hi1, hi3, hi5, hi6, hi7] (byte 0 only of W[14..65])
+    let rows_w_both_b0: Vec<Vec<Fp>> = (0u32..256)
         .map(|b| {
             vec![
                 Fp::new(b), Fp::new(sp8_u32(b)),
@@ -175,8 +204,8 @@ pub fn register_sha_tables(cs: &mut ConstraintSystem, id_byte: u32) -> ShaTableI
             ]
         })
         .collect();
-    let id_sha512_w_both = cs.tables.len() as u32;
-    cs.add_table(LookupTable::new(id_sha512_w_both, "T_sha512_w_both", rows_w_both));
+    let id_sha512_w_both_b0 = cs.tables.len() as u32;
+    cs.add_table(LookupTable::new(id_sha512_w_both_b0, "T_sha512_w_both_b0", rows_w_both_b0));
 
     // 10. T_sha256_all (256 rows): [b, sp, hi1, hi2, hi3, hi5, hi6, hi7]
     let rows_256: Vec<Vec<Fp>> = (0u32..256)
@@ -201,8 +230,10 @@ pub fn register_sha_tables(cs: &mut ConstraintSystem, id_byte: u32) -> ShaTableI
         id_sha512_a,
         id_sha512_e,
         id_sha512_w_s0,
+        id_sha512_w_s0_b0,
         id_sha512_w_s1,
         id_sha512_w_both,
+        id_sha512_w_both_b0,
         id_sha256_all,
     }
 }
@@ -528,7 +559,7 @@ enum StateIn64 {
 #[derive(Clone, Copy)]
 enum Sha512WordA {
     Const(u64),
-    Dyn { bytes: Word64Bytes, sp: [Var; 8], hi2: [Var; 8], hi4: [Var; 8], hi7: [Var; 8] },
+    Dyn { bytes: Word64Bytes, sp: [Var; 8], hi4: [Var; 8], h27: [Var; 8] },
     DynPlain(Word64Bytes),
 }
 
@@ -543,9 +574,18 @@ enum Sha512WordE {
 enum Sha512WordW {
     Const(u64),
     Plain(Word64Bytes),
-    S0Only { bytes: Word64Bytes, sp: [Var; 8], hi1: [Var; 8], hi7: [Var; 8] },
+    S0Only { bytes: Word64Bytes, sp: [Var; 8], hi1_0: Var, hi7_0: Var, h17_hi: [Var; 7] },
     S1Only { bytes: Word64Bytes, sp: [Var; 8], hi3: [Var; 8], hi5: [Var; 8], hi6: [Var; 8] },
-    Both { bytes: Word64Bytes, sp: [Var; 8], hi1: [Var; 8], hi3: [Var; 8], hi5: [Var; 8], hi6: [Var; 8], hi7: [Var; 8] },
+    Both {
+        bytes: Word64Bytes,
+        sp: [Var; 8],
+        hi1_0: Var,
+        hi7_0: Var,
+        h17_hi: [Var; 7],
+        hi3: [Var; 8],
+        hi5: [Var; 8],
+        hi6: [Var; 8],
+    },
 }
 
 impl Sha512WordA {
@@ -629,22 +669,21 @@ fn prepare_sha512_a(cs: &mut ConstraintSystem, id_a: u32, inp: StateIn64) -> Sha
     match inp {
         StateIn64::Const(v) => Sha512WordA::Const(v),
         StateIn64::Dyn(bytes) => {
-            let mut sp = [0; 8]; let mut hi2 = [0; 8]; let mut hi4 = [0; 8]; let mut hi7 = [0; 8];
+            let mut sp = [0; 8]; let mut hi4 = [0; 8]; let mut h27 = [0; 8];
             for i in 0..8 {
                 let b = cs.z[bytes[i]].0;
                 sp[i] = cs.alloc_witness(Fp::new(sp8_u32(b)));
-                hi2[i] = cs.alloc_witness(Fp::new(sp_hi(b, 2)));
                 hi4[i] = cs.alloc_witness(Fp::new(sp_hi(b, 4)));
-                hi7[i] = cs.alloc_witness(Fp::new(sp_hi(b, 7)));
+                h27[i] = cs.alloc_witness(Fp::new(sp_hi(b, 2) + sp_hi(b, 7)));
                 cs.add_lookup(
                     id_a,
                     vec![
                         LinearComb::var(bytes[i]), LinearComb::var(sp[i]),
-                        LinearComb::var(hi2[i]), LinearComb::var(hi4[i]), LinearComb::var(hi7[i]),
+                        LinearComb::var(hi4[i]), LinearComb::var(h27[i]),
                     ],
                 );
             }
-            Sha512WordA::Dyn { bytes, sp, hi2, hi4, hi7 }
+            Sha512WordA::Dyn { bytes, sp, hi4, h27 }
         }
     }
 }
@@ -690,18 +729,26 @@ fn prepare_sha512_w_role(
             Sha512WordW::Plain(bytes)
         }
         (true, false) => {
-            let mut sp = [0; 8]; let mut hi1 = [0; 8]; let mut hi7 = [0; 8];
-            for i in 0..8 {
+            let mut sp = [0; 8];
+            let b0 = cs.z[bytes[0]].0;
+            sp[0] = cs.alloc_witness(Fp::new(sp8_u32(b0)));
+            let hi1_0 = cs.alloc_witness(Fp::new(sp_hi(b0, 1)));
+            let hi7_0 = cs.alloc_witness(Fp::new(sp_hi(b0, 7)));
+            cs.add_lookup(
+                tids.id_sha512_w_s0_b0,
+                vec![LinearComb::var(bytes[0]), LinearComb::var(sp[0]), LinearComb::var(hi1_0), LinearComb::var(hi7_0)],
+            );
+            let mut h17_hi = [0; 7];
+            for i in 1..8 {
                 let b = cs.z[bytes[i]].0;
                 sp[i] = cs.alloc_witness(Fp::new(sp8_u32(b)));
-                hi1[i] = cs.alloc_witness(Fp::new(sp_hi(b, 1)));
-                hi7[i] = cs.alloc_witness(Fp::new(sp_hi(b, 7)));
+                h17_hi[i - 1] = cs.alloc_witness(Fp::new(sp_hi(b, 1) + sp_hi(b, 7)));
                 cs.add_lookup(
                     tids.id_sha512_w_s0,
-                    vec![LinearComb::var(bytes[i]), LinearComb::var(sp[i]), LinearComb::var(hi1[i]), LinearComb::var(hi7[i])],
+                    vec![LinearComb::var(bytes[i]), LinearComb::var(sp[i]), LinearComb::var(h17_hi[i - 1])],
                 );
             }
-            Sha512WordW::S0Only { bytes, sp, hi1, hi7 }
+            Sha512WordW::S0Only { bytes, sp, hi1_0, hi7_0, h17_hi }
         }
         (false, true) => {
             let mut sp = [0; 8]; let mut hi3 = [0; 8]; let mut hi5 = [0; 8]; let mut hi6 = [0; 8];
@@ -722,26 +769,40 @@ fn prepare_sha512_w_role(
             Sha512WordW::S1Only { bytes, sp, hi3, hi5, hi6 }
         }
         (true, true) => {
-            let mut sp = [0; 8]; let mut hi1 = [0; 8]; let mut hi3 = [0; 8];
-            let mut hi5 = [0; 8]; let mut hi6 = [0; 8]; let mut hi7 = [0; 8];
-            for i in 0..8 {
+            let mut sp = [0; 8]; let mut hi3 = [0; 8]; let mut hi5 = [0; 8]; let mut hi6 = [0; 8];
+            let b0 = cs.z[bytes[0]].0;
+            sp[0] = cs.alloc_witness(Fp::new(sp8_u32(b0)));
+            let hi1_0 = cs.alloc_witness(Fp::new(sp_hi(b0, 1)));
+            hi3[0] = cs.alloc_witness(Fp::new(sp_hi(b0, 3)));
+            hi5[0] = cs.alloc_witness(Fp::new(sp_hi(b0, 5)));
+            hi6[0] = cs.alloc_witness(Fp::new(sp_hi(b0, 6)));
+            let hi7_0 = cs.alloc_witness(Fp::new(sp_hi(b0, 7)));
+            cs.add_lookup(
+                tids.id_sha512_w_both_b0,
+                vec![
+                    LinearComb::var(bytes[0]), LinearComb::var(sp[0]),
+                    LinearComb::var(hi1_0), LinearComb::var(hi3[0]),
+                    LinearComb::var(hi5[0]), LinearComb::var(hi6[0]), LinearComb::var(hi7_0),
+                ],
+            );
+            let mut h17_hi = [0; 7];
+            for i in 1..8 {
                 let b = cs.z[bytes[i]].0;
                 sp[i] = cs.alloc_witness(Fp::new(sp8_u32(b)));
-                hi1[i] = cs.alloc_witness(Fp::new(sp_hi(b, 1)));
+                h17_hi[i - 1] = cs.alloc_witness(Fp::new(sp_hi(b, 1) + sp_hi(b, 7)));
                 hi3[i] = cs.alloc_witness(Fp::new(sp_hi(b, 3)));
                 hi5[i] = cs.alloc_witness(Fp::new(sp_hi(b, 5)));
                 hi6[i] = cs.alloc_witness(Fp::new(sp_hi(b, 6)));
-                hi7[i] = cs.alloc_witness(Fp::new(sp_hi(b, 7)));
                 cs.add_lookup(
                     tids.id_sha512_w_both,
                     vec![
                         LinearComb::var(bytes[i]), LinearComb::var(sp[i]),
-                        LinearComb::var(hi1[i]), LinearComb::var(hi3[i]),
-                        LinearComb::var(hi5[i]), LinearComb::var(hi6[i]), LinearComb::var(hi7[i]),
+                        LinearComb::var(h17_hi[i - 1]), LinearComb::var(hi3[i]),
+                        LinearComb::var(hi5[i]), LinearComb::var(hi6[i]),
                     ],
                 );
             }
-            Sha512WordW::Both { bytes, sp, hi1, hi3, hi5, hi6, hi7 }
+            Sha512WordW::Both { bytes, sp, hi1_0, hi7_0, h17_hi, hi3, hi5, hi6 }
         }
     }
 }
@@ -790,14 +851,26 @@ fn gadget_sha512_compress_inner(
                 let s0 = v.rotate_right(1) ^ v.rotate_right(8) ^ (v >> 7);
                 (Some(s0), const_u64_to_lcs(s0))
             }
-            Sha512WordW::S0Only { sp, hi1, hi7, .. } | Sha512WordW::Both { sp, hi1, hi7, .. } => {
-                let r1 = rotr_sparse_lcs(&sp, &hi1, 1);
-                let r8 = rotr_sparse_lcs(&sp, &hi1, 8);
-                let sh7 = shr_sparse_lcs(&sp, &hi7, 7);
+            Sha512WordW::S0Only { sp, hi1_0, hi7_0, h17_hi, .. }
+            | Sha512WordW::Both { sp, hi1_0, hi7_0, h17_hi, .. } => {
+                // Fused s0(w) = ROTR(1) ^ ROTR(8) ^ SHR(7) using `h17 = hi1 + hi7` (Lean-verified!):
+                //   k < 7: h17[k] + (4^7 + 1 + 4^1)*sp[k+1] - 4^8*h17[k+1]
+                //   k = 7: h17[7] + (4^7 + 1)*sp[0] - 4^8*hi1[0]
                 let s0_sum: [LinearComb; 8] = std::array::from_fn(|k| {
-                    let mut lc = r1[k].clone();
-                    lc.add_lc(&r8[k], Fp::ONE);
-                    lc.add_lc(&sh7[k], Fp::ONE);
+                    let mut lc = LinearComb::zero();
+                    if k == 0 {
+                        lc.add_term(hi1_0, Fp::ONE);
+                        lc.add_term(hi7_0, Fp::ONE);
+                    } else {
+                        lc.add_term(h17_hi[k - 1], Fp::ONE);
+                    }
+                    if k < 7 {
+                        lc.add_term(sp[k + 1], Fp::new(16389)); // 4^7 + 1 + 4
+                        lc.add_term(h17_hi[k], -Fp::new(65536)); // -4^8
+                    } else {
+                        lc.add_term(sp[0], Fp::new(16385)); // 4^7 + 1
+                        lc.add_term(hi1_0, -Fp::new(65536)); // -4^8
+                    }
                     lc
                 });
                 (None, unpack_xor8_word(cs, tids.id_xor8, &s0_sum))
@@ -909,14 +982,19 @@ fn gadget_sha512_compress_inner(
                 let s0 = v.rotate_right(28) ^ v.rotate_right(34) ^ v.rotate_right(39);
                 (Some(s0), const_u64_to_lcs(s0))
             }
-            Sha512WordA::Dyn { sp, hi2, hi4, hi7, .. } => {
-                let a28 = rotr_sparse_lcs(&sp, &hi4, 28);
-                let a34 = rotr_sparse_lcs(&sp, &hi2, 34);
-                let a39 = rotr_sparse_lcs(&sp, &hi7, 39);
+            Sha512WordA::Dyn { sp, hi4, h27, .. } => {
+                // Fused S0(a) = ROTR(28) ^ ROTR(34) ^ ROTR(39) using `h27 = hi2 + hi7` (Lean-verified!):
+                //   hi4[k+3] + 256*sp[k+4] - 65536*hi4[k+4] + h27[k+4] + 4100*sp[k+5] - 65536*h27[k+5]
                 let s0_sum: [LinearComb; 8] = std::array::from_fn(|k| {
-                    let mut lc = a28[k].clone();
-                    lc.add_lc(&a34[k], Fp::ONE);
-                    lc.add_lc(&a39[k], Fp::ONE);
+                    let i3 = (k + 3) & 7;
+                    let i4 = (k + 4) & 7;
+                    let i5 = (k + 5) & 7;
+                    let mut lc = LinearComb::var(hi4[i3]);
+                    lc.add_term(sp[i4], Fp::new(256)); // 4^4
+                    lc.add_term(hi4[i4], -Fp::new(65536)); // -4^8
+                    lc.add_term(h27[i4], Fp::ONE);
+                    lc.add_term(sp[i5], Fp::new(4100)); // 4^6 + 4^1
+                    lc.add_term(h27[i5], -Fp::new(65536)); // -4^8
                     lc
                 });
                 (None, unpack_xor8_word(cs, tids.id_xor8, &s0_sum))

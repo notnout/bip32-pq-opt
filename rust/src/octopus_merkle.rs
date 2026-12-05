@@ -6,6 +6,7 @@
 //! - Exact minimal deduplicated **Octopus Merged Merkle** opening & strict independent verification
 //!   (rejects trailing siblings, out-of-order indices, or root mismatch).
 
+use crate::sha::sha256;
 use crate::sha_hw::sha256_compress_fast;
 use std::thread;
 
@@ -13,6 +14,24 @@ const SHA256_IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
+
+/// Nothing-up-my-sleeve domain-separated IV for 2-to-1 Davies-Meyer internal Merkle nodes:
+/// `MERKLE_NODE_IV = SHA256("bip32-pq-opt:merkle-node:v1")` — strictly distinct from `SHA256_IV`
+/// (machine-checked in `Bip32PqLean.WhirSoundness.merkle_node_iv_distinct_from_sha256_iv`) so
+/// internal 64-byte compressions can NEVER domain-collide with padded leaf hashes or raw SHA-256!
+pub const MERKLE_NODE_IV: [u32; 8] = [
+    0xb309d15b, 0xabd0860c, 0x1a8ddf9b, 0x9229ba55,
+    0xc5e0776b, 0xf7ba4501, 0x442f9175, 0x3e72bc13,
+];
+
+/// Runtime self-check confirming `MERKLE_NODE_IV == SHA256("bip32-pq-opt:merkle-node:v1")`.
+pub fn verify_merkle_node_iv() {
+    let digest = sha256(b"bip32-pq-opt:merkle-node:v1");
+    for i in 0..8 {
+        let w = u32::from_be_bytes(digest[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!(w, MERKLE_NODE_IV[i], "MERKLE_NODE_IV mismatch!");
+    }
+}
 
 /// Domain-separated hardware SHA-256 hash of a leaf payload (arbitrary length -> 32B digest).
 #[inline]
@@ -55,14 +74,14 @@ pub fn hash_leaf_hw(domain_tag: u8, payload: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Hardware 2-to-1 internal node hash (1 single ARMv8 `FEAT_SHA256` compression!).
+/// Hardware 2-to-1 internal node hash (1 single ARMv8 `FEAT_SHA256` / x86 SHA-NI compression!)
+/// using domain-separated `MERKLE_NODE_IV` so internal nodes can never collide with leaf hashes.
 #[inline]
 pub fn hash_node_hw(left: &[u8; 32], right: &[u8; 32], digest_bytes: usize) -> [u8; 32] {
     let mut block = [0u8; 64];
     block[0..digest_bytes].copy_from_slice(&left[0..digest_bytes]);
     block[32..32 + digest_bytes].copy_from_slice(&right[0..digest_bytes]);
-    // Domain byte at end when truncated, or direct 64-byte compression when digest_bytes == 32
-    let mut st = SHA256_IV;
+    let mut st = MERKLE_NODE_IV;
     sha256_compress_fast(&mut st, &block);
     let mut out = [0u8; 32];
     for i in 0..8 {

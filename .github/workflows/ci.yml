@@ -88,4 +88,4 @@ jobs:
           fi
           COUNT=$(echo "$OUT" | grep -cE "depends on axioms|does not depend on any axioms")
           echo "PASS: $COUNT theorems verified with standard axioms only!"
-          test "$COUNT" -ge 60
+          test "$COUNT" -ge 72

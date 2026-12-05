@@ -18,6 +18,10 @@ Printed during `./scripts/loop.sh` to guarantee zero `sorryAx` and zero `Lean.of
 #print axioms Bip32PqLean.Secp256k1.evalLimbs16_lt_256
 #print axioms Bip32PqLean.Secp256k1.mod_mul_witness_sound
 #print axioms Bip32PqLean.Secp256k1.chord_slope_unique
+#print axioms Bip32PqLean.Secp256k1.secp_n_lt_256
+#print axioms Bip32PqLean.Secp256k1.enforce_lt_secp_n_sound
+#print axioms Bip32PqLean.Secp256k1.bip32_scalar_mod_n_add_sound
+#print axioms Bip32PqLean.Secp256k1.u256_nonzero_witness_sound
 #print axioms Bip32PqLean.KoalaBear.koala_p_formula
 #print axioms Bip32PqLean.KoalaBear.koala_p_two_adicity
 #print axioms Bip32PqLean.KoalaBear.koala_w24_half_order
@@ -29,6 +33,8 @@ Printed during `./scripts/loop.sh` to guarantee zero `sorryAx` and zero `Lean.of
 #print axioms Bip32PqLean.KoalaBear.koala_multicoset_squaring_injective
 #print axioms Bip32PqLean.KoalaBear.koala_barrett_mu_spec
 #print axioms Bip32PqLean.KoalaBear.koala_barrett_mul_exact
+#print axioms Bip32PqLean.KoalaBear.koala_mont_constants_spec
+#print axioms Bip32PqLean.KoalaBear.koala_mont_mul_exact
 #print axioms Bip32PqLean.LogUpGkr.logup_gkr_4ary_gate_exact
 #print axioms Bip32PqLean.LogUpGkr.logup_gkr_5ary_gate_exact
 #print axioms Bip32PqLean.LogUpGkr.logup_gkr_nonzero_denom_4
@@ -45,6 +51,9 @@ Printed during `./scripts/loop.sh` to guarantee zero `sorryAx` and zero `Lean.of
 #print axioms Bip32PqLean.SparseBase4.sha512_24bit_add_no_overflow
 #print axioms Bip32PqLean.SparseBase4.sparse8_lo_elimination_exact
 #print axioms Bip32PqLean.SparseBase4.sha_and8_sparse_exact
+#print axioms Bip32PqLean.SparseBase4.sha512_fused_h27_exact
+#print axioms Bip32PqLean.SparseBase4.sha512_fused_h17_exact
+#print axioms Bip32PqLean.SparseBase4.sha256_add_mod32_no_overflow
 #print axioms Bip32PqLean.Bip86Spec.evalLimbs_extractWindows_8x32
 #print axioms Bip32PqLean.Bip86Spec.offset_cancels_exact
 #print axioms Bip32PqLean.Bip86Spec.offset_window_no_self_or_neg
@@ -67,6 +76,9 @@ Printed during `./scripts/loop.sh` to guarantee zero `sorryAx` and zero `Lean.of
 #print axioms Bip32PqLean.WhirSoundness.zk_slot_to_poly_idx_injective
 #print axioms Bip32PqLean.WhirSoundness.zk_slot_disjoint_from_blind_half
 #print axioms Bip32PqLean.WhirSoundness.zk_blinding_capacity_margin
+#print axioms Bip32PqLean.WhirSoundness.zk_joint_rank_blinding_margin
+#print axioms Bip32PqLean.WhirSoundness.cfs17_hypercube_sum_exact
+#print axioms Bip32PqLean.WhirSoundness.merkle_node_iv_distinct_from_sha256_iv
 #print axioms Bip32PqLean.GeneratedCert.frontierPq100Johnson_sound
 #print axioms Bip32PqLean.GeneratedCert.frontierCl128Johnson_sound
 #print axioms Bip32PqLean.GeneratedCert.frontierCl128Capacity_sound
