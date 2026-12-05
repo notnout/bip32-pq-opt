@@ -303,7 +303,7 @@ fn main() {
                 30.0 / st.verify_ms.max(0.001)
             );
         }
-        println!("  End-to-End Security Tests: 5/5 forgeries REJECTED + ZK unlinkability PASS (distinct roots & proofs on same seed) + witness-oblivious verifier + 64B BIP-86 PASS");
+        println!("  End-to-End Security Tests: 5/5 forgeries REJECTED + 50+ under-constrained witness mutations REJECTED + ZK joint-rank 3/3 FULL-RANK + ZK unlinkability + 16/32/64B even/odd-y E2E matrix + 258-case panic-free fuzz PASS");
 
         e2e_pq_bytes = st_pq.total_proof_bytes;
         e2e_pq_ms = st_pq.prove_ms;

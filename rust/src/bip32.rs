@@ -1,5 +1,6 @@
 //! Official BIP-32 / BIP-86 Taproot key derivation & exact `roasbeef/bip32-pq-zkp` public claim.
 
+use crate::rng::{zeroize_bytes, zeroize_u64};
 use crate::secp256k1::{
     fn_add_with_quotient, point_add_ref, scalar_mul_ref, AffinePoint, WindowedGTable8, SECP_G,
     SECP_N, U256,
@@ -56,11 +57,23 @@ pub struct Bip86Derived {
     pub claim: Bip86Claim,
 }
 
+impl Bip86Derived {
+    /// Wipe all private scalar/chaincode material (`master_k`, `master_c`, `final_k`, `tweak_t`)
+    /// using volatile writes + compiler fence after the public journal has been extracted.
+    pub fn zeroize_secrets(&mut self) {
+        zeroize_u64(&mut self.master_k.0);
+        zeroize_bytes(&mut self.master_c);
+        zeroize_u64(&mut self.final_k.0);
+        zeroize_u64(&mut self.tweak_t.0);
+    }
+}
+
 /// Reference BIP-32 + BIP-86 derivation using standard double-and-add (for cross-checking).
 pub fn derive_bip86_reference(seed: &[u8], path: &[u32]) -> Bip86Derived {
-    let i0 = hmac_sha512(b"Bitcoin seed", seed);
+    let mut i0 = hmac_sha512(b"Bitcoin seed", seed);
     let mut k = U256::from_be_bytes(&i0[0..32].try_into().unwrap());
     let mut c: [u8; 32] = i0[32..64].try_into().unwrap();
+    zeroize_bytes(&mut i0);
     assert!(!k.is_zero() && k.lt(&SECP_N));
     let master_k = k;
     let master_c = c;
@@ -75,14 +88,17 @@ pub fn derive_bip86_reference(seed: &[u8], path: &[u32]) -> Bip86Derived {
             data[0..33].copy_from_slice(&pub_pt.ser_compressed());
         }
         data[33..37].copy_from_slice(&idx.to_be_bytes());
-        let i_next = hmac_sha512(&c, &data);
+        let mut i_next = hmac_sha512(&c, &data);
+        zeroize_bytes(&mut data);
         let il = U256::from_be_bytes(&i_next[0..32].try_into().unwrap());
         assert!(il.lt(&SECP_N));
         let (k_next, _) = fn_add_with_quotient(il, k);
         assert!(!k_next.is_zero());
         k = k_next;
         c = i_next[32..64].try_into().unwrap();
+        zeroize_bytes(&mut i_next);
     }
+    zeroize_bytes(&mut c);
 
     let raw_int = scalar_mul_ref(k, SECP_G).unwrap();
     let (internal_pt, internal_was_odd) = raw_int.normalize_even_y();

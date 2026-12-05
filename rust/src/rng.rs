@@ -35,6 +35,26 @@ pub fn zeroize_fp(buf: &mut [Fp]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Securely wipe a slice of KoalaBear `Fp4` elements (CFS17 masks / folded polynomials) using volatile writes.
+#[inline(never)]
+pub fn zeroize_fp4(buf: &mut [Fp4]) {
+    for x in buf.iter_mut() {
+        for lane in x.0.iter_mut() {
+            unsafe { write_volatile(&mut lane.0, 0u32) };
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Securely wipe a `u64` limb buffer (`U256` private keys / scalars) using volatile writes.
+#[inline(never)]
+pub fn zeroize_u64(buf: &mut [u64]) {
+    for x in buf.iter_mut() {
+        unsafe { write_volatile(x, 0u64) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 #[cfg(not(windows))]
 fn fill_os_entropy(dst: &mut [u8; 32]) {
     use std::fs::File;

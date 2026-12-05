@@ -338,23 +338,48 @@ theorem roundSoundnessMargin_sound_union (R : Nat) (h1 : 1 ≤ R) (h4 : R ≤ 4)
   rcases hR with rfl | rfl | rfl | rfl <;> cases regime <;>
     exact ⟨by decide, fun h => by cases h <;> decide⟩
 
-/-- Exact mirror of `rust/src/spartan_whir.rs::ZkPolyLayout::slot_to_poly_idx` for `256` chunks:
-    chunks `m < 128` store data in the low half `[0 .. dataPerChunk)`, leaving the high half random;
-    chunks `m ≥ 128` flip to store data in the high half `[chunkSz - dataPerChunk .. chunkSz)`,
-    leaving the low half random! -/
+/-- Exact mirror of `rust/src/spartan_whir.rs::ZkPolyLayout::data_quarters` (`C(4,2) = 6` rotating
+    quarter pairs `(d0, d1)` indexed by `(m + m / 4) % 6`), preventing any proper subset of coset
+    residues from decoupling from `FinalPoly` at ANY WHIR folding depth! -/
+def zkDataQuarters (m : Nat) : Nat × Nat :=
+  match (m + m / 4) % 6 with
+  | 0 => (0, 1)
+  | 1 => (1, 2)
+  | 2 => (2, 3)
+  | 3 => (0, 3)
+  | 4 => (0, 2)
+  | _ => (1, 3)
+
+/-- Exact mirror of `rust/src/spartan_whir.rs::ZkPolyLayout::slot_to_poly_idx` for `256` chunks
+    (`chunkSz = 4096`, `qSz = 1024`, `dataPerChunk = 2044`, `halfData = 1022`):
+    places `1022` slots into quarter `d0` and `1022` slots into quarter `d1`, leaving the other
+    two complete `1024`-element quarters (`+ 4` tail slots = `2,052` slots/chunk) pure OS-CSPRNG random! -/
 def zkSlotToPolyIdx (chunkSz dataPerChunk slot : Nat) : Nat :=
   let m := slot / dataPerChunk
   let off := slot % dataPerChunk
-  if m < 128 then
-    m * chunkSz + off
+  let qSz := chunkSz / 4
+  let halfData := dataPerChunk / 2
+  let dq := zkDataQuarters m
+  if off < halfData then
+    m * chunkSz + dq.1 * qSz + off
   else
-    m * chunkSz + (chunkSz - dataPerChunk) + off
+    m * chunkSz + dq.2 * qSz + (off - halfData)
+
+/-- Every chunk's rotating data quarters satisfy `0 ≤ d0 < d1 < 4`. -/
+theorem zkDataQuarters_lt (m : Nat) :
+    (zkDataQuarters m).1 < (zkDataQuarters m).2 ∧ (zkDataQuarters m).2 < 4 := by
+  unfold zkDataQuarters
+  have hmod : (m + m / 4) % 6 < 6 := Nat.mod_lt _ (by decide)
+  have hc : (m + m / 4) % 6 = 0 ∨ (m + m / 4) % 6 = 1 ∨ (m + m / 4) % 6 = 2 ∨
+            (m + m / 4) % 6 = 3 ∨ (m + m / 4) % 6 = 4 ∨ (m + m / 4) % 6 = 5 := by omega
+  rcases hc with h | h | h | h | h | h <;> rw [h] <;> decide
 
 /-- Every logical data slot `slot < 256 * 2044` maps strictly inside `poly_w[0 .. 2^20)`! -/
 theorem zk_slot_to_poly_idx_in_bounds {slot : Nat} (h : slot < 256 * 2044) :
     zkSlotToPolyIdx 4096 2044 slot < 2 ^ 20 := by
   unfold zkSlotToPolyIdx
   dsimp only
+  have hq := zkDataQuarters_lt (slot / 2044)
   split <;> omega
 
 /-- Strict injectivity of `zkSlotToPolyIdx 4096 2044`: NO two distinct witness/table/mask data
@@ -365,20 +390,27 @@ theorem zk_slot_to_poly_idx_injective {s1 s2 : Nat}
     s1 = s2 := by
   unfold zkSlotToPolyIdx at heq
   dsimp only at heq
+  have hq1 := zkDataQuarters_lt (s1 / 2044)
+  have hq2 := zkDataQuarters_lt (s2 / 2044)
+  have hm_eq : s1 / 2044 = s2 / 2044 := by
+    split at heq <;> split at heq <;> omega
+  rw [hm_eq] at heq hq1
   split at heq <;> split at heq <;> omega
 
-/-- Exact disjointness between ALL data slots and the `2,052`-element MSB-flipped OS-CSPRNG blinding
-    region of every chunk `m ∈ 0..256`:
-    - for `m < 128`, no data slot ever lands in `[m * 4096 + 2044, (m + 1) * 4096)`;
-    - for `m ≥ 128`, no data slot ever lands in `[m * 4096, m * 4096 + 2052)`! -/
-theorem zk_slot_disjoint_from_blind_half {slot m idx : Nat}
-    (hs : slot < 256 * 2044) (hm : m < 256)
-    (hblind : if m < 128 then m * 4096 + 2044 ≤ idx ∧ idx < (m + 1) * 4096
-              else m * 4096 ≤ idx ∧ idx < m * 4096 + 2052) :
+/-- Exact disjointness between ALL data slots and BOTH `1,024`-element OS-CSPRNG blind quarters
+    (`q ≠ d0 ∧ q ≠ d1`) of every chunk `m ∈ 0..256`! -/
+theorem zk_slot_disjoint_from_blind_half {slot m q idx : Nat}
+    (_hs : slot < 256 * 2044) (_hm : m < 256) (hq4 : q < 4)
+    (hnot0 : q ≠ (zkDataQuarters m).1) (hnot1 : q ≠ (zkDataQuarters m).2)
+    (hidx : m * 4096 + q * 1024 ≤ idx ∧ idx < m * 4096 + (q + 1) * 1024) :
     zkSlotToPolyIdx 4096 2044 slot ≠ idx := by
   unfold zkSlotToPolyIdx
   dsimp only
-  split at hblind <;> split <;> omega
+  have hqs := zkDataQuarters_lt (slot / 2044)
+  by_cases hmeq : slot / 2044 = m
+  · rw [hmeq] at hqs ⊢
+    split <;> omega
+  · split <;> omega
 
 /-- Exact machine-checked Zero-Knowledge blinding capacity bounds for `log_w = 20` (`chunkSz = 4096`,
     `dataPerChunk = 2044`):
@@ -403,6 +435,16 @@ theorem zk_joint_rank_blinding_margin :
     3 * (15 + 3 + 2) < 64 ∧
     2 * (8 + 4 + 2) < 32 := by
   decide
+
+/-- Symbolic joint-rank blinding surplus theorem: for ANY `finalVars ≥ 6`, whenever total
+    per-subpolynomial revealed channels `q + 2*k + ood` are strictly below `2^(finalVars - 1)`,
+    there is strictly positive independent blinding headroom! -/
+theorem zk_joint_rank_margin_general {finalVars q k ood : Nat}
+    (hfv : 6 ≤ finalVars) (hlt : q + 2 * k + ood < 2 ^ (finalVars - 1)) :
+    32 ≤ 2 ^ (finalVars - 1) ∧ 1 ≤ 2 ^ (finalVars - 1) - (q + 2 * k + ood) := by
+  have h5 : 5 ≤ finalVars - 1 := by omega
+  have hpow : 2 ^ 5 ≤ 2 ^ (finalVars - 1) := Nat.pow_le_pow_right (by omega) h5
+  exact ⟨hpow, by omega⟩
 
 /-- Exact inductive proof of the **Chiesa–Forbes–Spooner (CFS17)** separable sumcheck mask
     hypercube-sum identity over `{0, 1}^m`:
@@ -460,6 +502,59 @@ theorem cfs17_hypercube_sum_exact (a0 : Int) (c0 : Int) (rest : List Int) :
           ((2 : Int) ^ tail.length * (c1 + listSumInt tail) + (2 : Int) ^ tail.length * (c1 + listSumInt tail)) := by
         rw [Int.mul_add, two_pow_succ_int tail.length, Int.add_mul, Int.add_mul]
       omega
+
+/-- Exact mirror of `rust/src/spartan_whir.rs::CfsMask::round_evals` at round `k` with `rem` remaining
+    unbound variables after round `k`: `r_k(t) = 2^rem * (pref + varPart(t)) + suffTerm`. -/
+def cfsRoundEval (pref varPart suffSum : Int) (rem : Nat) : Int :=
+  let suffTerm := if rem = 0 then 0 else (2 ^ (rem - 1) : Int) * suffSum
+  (2 ^ rem : Int) * (pref + varPart) + suffTerm
+
+/-- Exact running sumcheck claim at the start of a round with `rem` unbound variables AFTER this round:
+    `claim = 2^(rem + 1) * pref + 2^rem * (ck1 + suffSum)`. -/
+def cfsRoundClaim (pref ck1 suffSum : Int) (rem : Nat) : Int :=
+  (2 ^ (rem + 1) : Int) * pref + (2 ^ rem : Int) * (ck1 + suffSum)
+
+/-- **CFS17 Round-Sum Exactness**: at EVERY round `k` (`rem = 0` with empty suffix `suffSum = 0`,
+    OR `rem > 0` with arbitrary suffix sum), `r_k(0) + r_k(1) = claim_k` holds identically! -/
+theorem cfs17_round_sum_exact (pref ck1 suffSum : Int) (rem : Nat) (h0 : rem = 0 → suffSum = 0) :
+    cfsRoundEval pref 0 suffSum rem + cfsRoundEval pref ck1 suffSum rem =
+      cfsRoundClaim pref ck1 suffSum rem := by
+  unfold cfsRoundEval cfsRoundClaim
+  cases rem with
+  | zero =>
+      have hs := h0 rfl
+      subst hs
+      simp only [↓reduceIte, Int.add_zero, Int.pow_zero, Int.one_mul]
+      have h2 : (2 : Int) ^ (0 + 1) = 2 := by decide
+      rw [h2]
+      omega
+  | succ r =>
+      simp only [Nat.succ_ne_zero, ↓reduceIte, Nat.add_sub_cancel, Int.add_zero]
+      have h1 : (2 : Int) ^ (r + 1) * (pref + ck1) =
+          (2 : Int) ^ (r + 1) * pref + (2 : Int) ^ (r + 1) * ck1 := Int.mul_add _ _ _
+      have h2 : (2 : Int) ^ (r + 1 + 1) * pref =
+          (2 : Int) ^ (r + 1) * pref + (2 : Int) ^ (r + 1) * pref := by
+        rw [two_pow_succ_int, Int.add_mul]
+      have h3 : (2 : Int) ^ (r + 1) * (ck1 + suffSum) =
+          (2 : Int) ^ (r + 1) * ck1 + ((2 : Int) ^ r * suffSum + (2 : Int) ^ r * suffSum) := by
+        rw [Int.mul_add, two_pow_succ_int r, Int.add_mul, Int.add_mul]
+      omega
+
+/-- **CFS17 Round-Folding Transition Exactness**: binding round `k` at verifier challenge `α_k`
+    (with `pref' = pref + varPart(α_k)`) yields `r_k(α_k) = claim_{k+1}` for every intermediate round
+    (`rem = r + 1`), AND `r_{m-1}(α_{m-1}) = pref' = R(α_0, ..., α_{m-1})` at the final round (`rem = 0`)! -/
+theorem cfs17_round_folding_exact (pref varAtAlpha nextCk1 tailSuff : Int) (rem : Nat) :
+    (rem = 0 → cfsRoundEval pref varAtAlpha 0 0 = pref + varAtAlpha) ∧
+    (∀ r, rem = r + 1 →
+      cfsRoundEval pref varAtAlpha (nextCk1 + tailSuff) (r + 1) =
+        cfsRoundClaim (pref + varAtAlpha) nextCk1 tailSuff r) := by
+  constructor
+  · intro _
+    unfold cfsRoundEval
+    simp only [↓reduceIte, Int.pow_zero, Int.one_mul, Int.add_zero]
+  · intro r _
+    unfold cfsRoundEval cfsRoundClaim
+    simp only [Nat.succ_ne_zero, ↓reduceIte, Nat.add_sub_cancel]
 
 /-- Domain separation of internal Davies–Meyer Merkle nodes (`MERKLE_NODE_IV = SHA256("bip32-pq-opt:merkle-node:v1")`)
     from standard FIPS 180-4 `SHA256_IV`! -/

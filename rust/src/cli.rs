@@ -11,6 +11,7 @@ use crate::bip86_full_circuit::{
     build_full_bip86_r1cs_with_binding, build_verifier_bip86_circuit_structure, SpendBindingV2,
 };
 use crate::koala::Fp;
+use crate::octopus_merkle::verify_merkle_node_iv;
 use crate::rng::{zeroize_bytes, zeroize_fp};
 use crate::secp256k1::WindowedGTable8;
 use crate::spartan_whir::{
@@ -576,6 +577,7 @@ fn flag_val(args: &[String], name: &str) -> Option<String> {
 }
 
 pub fn run_prove_cmd(args: &[String], g_table: &WindowedGTable8, hw_mhps: f64) {
+    verify_merkle_node_iv();
     let seed_hex = flag_val(args, "--seed").unwrap_or_else(|| {
         eprintln!("error: --seed <hex> is required (16 to 64 bytes hex)");
         process::exit(2);
@@ -703,6 +705,7 @@ pub fn run_prove_cmd(args: &[String], g_table: &WindowedGTable8, hw_mhps: f64) {
 }
 
 pub fn run_verify_cmd(args: &[String], g_table: &WindowedGTable8) {
+    verify_merkle_node_iv();
     let proof_path = flag_val(args, "--proof").unwrap_or_else(|| {
         eprintln!("error: --proof <proof.bin> is required");
         process::exit(2);
@@ -851,28 +854,35 @@ pub fn run_verify_cmd(args: &[String], g_table: &WindowedGTable8) {
     }
 }
 
-/// Deterministic 128-case untrusted-input fuzz battery for the RFC-8259 JSON parser:
-/// guarantees malformed, truncated, deeply nested, duplicate-key, and binary inputs
-/// are cleanly rejected with `Err` and NEVER panic.
+/// Deterministic 128+ case panic-freedom fuzz battery for the RFC-8259 JSON parser:
+/// wraps every parse in `catch_unwind` to guarantee malformed, truncated, deeply nested,
+/// duplicate-key, integer-overflow, oversized (100 KB), and binary inputs NEVER panic.
 pub fn run_json_parser_fuzz_selftest() {
     let corpus: &[&str] = &[
         "", " ", "null", "true", "false", "[]", "123", "\"str\"", "{", "}", "{{}}",
         "{\"a\":1,\"a\":2}", "{\"a\":1}{}", "{\"a\":1,}", "{\"a\":}", "{\"a\":\"\\u12\"}",
         "{\"a\":\"\\x00\"}", "{\"a\":\"unterminated", "{\"a\":01}", "{\"a\":-}", "{\"a\":1.}",
         "{\"a\":1e}", "{\"a\":1e+}", "{\"a\":\x01}", "[1,2,]", "{\"k\":true} trailing",
+        "{\"whir_num_vars\":999999999999999999999999999}",
+        "{\"whir_num_vars\":-1}",
     ];
     for &bad in corpus {
-        assert!(
-            JsonParser::parse_root_object(bad).is_err(),
-            "JSON parser must reject malformed input: {:?}",
-            bad
-        );
+        let res = std::panic::catch_unwind(|| JsonParser::parse_root_object(bad));
+        assert!(res.is_ok(), "JSON parser panicked on corpus input: {:?}", bad);
+        if bad.starts_with("{\"whir_num_vars\":") {
+            let obj = res.unwrap().expect("valid JSON syntax");
+            assert!(json_req_u32(&obj, "whir_num_vars").is_err());
+        } else {
+            assert!(res.unwrap().is_err(), "JSON parser must reject malformed input: {:?}", bad);
+        }
     }
-    // Excessive nesting depth (> 32) must be rejected without stack overflow
+    // Excessive nesting depth (> 32) and 100 KB oversized malformed JSON must reject without panic
     let deep = format!("{}{}", "[".repeat(64), "]".repeat(64));
-    assert!(JsonParser::parse_root_object(&deep).is_err());
+    assert!(std::panic::catch_unwind(|| JsonParser::parse_root_object(&deep)).unwrap().is_err());
     let deep_obj = format!("{}1{}", "{\"a\":".repeat(48), "}".repeat(48));
-    assert!(JsonParser::parse_root_object(&deep_obj).is_err());
+    assert!(std::panic::catch_unwind(|| JsonParser::parse_root_object(&deep_obj)).unwrap().is_err());
+    let huge = format!("{{\"k\":\"{}\"", "A".repeat(100_000));
+    assert!(std::panic::catch_unwind(|| JsonParser::parse_root_object(&huge)).unwrap().is_err());
 
     // 100 deterministic pseudo-random byte-mutated JSON strings
     let valid = "{\"claim_version\":1,\"whir_queries\":[26,15,13],\"taproot_output_key\":\"aa\"}";
@@ -882,29 +892,26 @@ pub fn run_json_parser_fuzz_selftest() {
         let mut bytes = valid.as_bytes().to_vec();
         match case % 4 {
             0 => {
-                // Truncate at pseudo-random offset
                 let cut = (state as usize) % bytes.len();
                 bytes.truncate(cut);
             }
             1 => {
-                // Corrupt 1-3 bytes with arbitrary ASCII
                 for k in 0..3 {
                     let pos = ((state >> (8 * k)) as usize) % bytes.len();
                     bytes[pos] = ((state >> (24 + 8 * k)) as u8) & 0x7F;
                 }
             }
             2 => {
-                // Duplicate a key
                 bytes.pop();
                 bytes.extend_from_slice(b",\"claim_version\":2}");
             }
             _ => {
-                // Append trailing garbage
                 bytes.extend_from_slice(b" garbage");
             }
         }
         if let Ok(s) = std::str::from_utf8(&bytes) {
-            let _ = JsonParser::parse_root_object(s); // Must never panic!
+            let r = std::panic::catch_unwind(|| JsonParser::parse_root_object(s));
+            assert!(r.is_ok(), "JSON parser panicked on fuzz case {}", case);
         }
     }
 }

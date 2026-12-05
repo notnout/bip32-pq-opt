@@ -77,7 +77,10 @@ Printed during `./scripts/loop.sh` to guarantee zero `sorryAx` and zero `Lean.of
 #print axioms Bip32PqLean.WhirSoundness.zk_slot_disjoint_from_blind_half
 #print axioms Bip32PqLean.WhirSoundness.zk_blinding_capacity_margin
 #print axioms Bip32PqLean.WhirSoundness.zk_joint_rank_blinding_margin
+#print axioms Bip32PqLean.WhirSoundness.zk_joint_rank_margin_general
 #print axioms Bip32PqLean.WhirSoundness.cfs17_hypercube_sum_exact
+#print axioms Bip32PqLean.WhirSoundness.cfs17_round_sum_exact
+#print axioms Bip32PqLean.WhirSoundness.cfs17_round_folding_exact
 #print axioms Bip32PqLean.WhirSoundness.merkle_node_iv_distinct_from_sha256_iv
 #print axioms Bip32PqLean.GeneratedCert.frontierPq100Johnson_sound
 #print axioms Bip32PqLean.GeneratedCert.frontierCl128Johnson_sound

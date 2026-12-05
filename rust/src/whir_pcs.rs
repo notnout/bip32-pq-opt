@@ -11,6 +11,7 @@ use crate::koala::{
     pack_fp4_slice, pack_fp_slice, unpack_fp4_slice, unpack_fp_slice, Fp, Fp4,
 };
 use crate::octopus_merkle::{hash_leaf_hw, verify_octopus, OctopusMerkleTree};
+use crate::rng::zeroize_fp4;
 use crate::transcript::Transcript;
 use std::thread;
 use std::time::Instant;
@@ -479,21 +480,24 @@ struct ProofReader<'a> {
 impl<'a> ProofReader<'a> {
     fn new(buf: &'a [u8]) -> Self { Self { buf, pos: 0 } }
     fn read_u32(&mut self) -> Result<u32, &'static str> {
-        if self.pos + 4 > self.buf.len() { return Err("eof u32"); }
-        let v = u32::from_le_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
-        self.pos += 4;
+        let end = self.pos.checked_add(4).ok_or("eof u32")?;
+        if end > self.buf.len() { return Err("eof u32"); }
+        let v = u32::from_le_bytes(self.buf[self.pos..end].try_into().unwrap());
+        self.pos = end;
         Ok(v)
     }
     fn read_u64(&mut self) -> Result<u64, &'static str> {
-        if self.pos + 8 > self.buf.len() { return Err("eof u64"); }
-        let v = u64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
-        self.pos += 8;
+        let end = self.pos.checked_add(8).ok_or("eof u64")?;
+        if end > self.buf.len() { return Err("eof u64"); }
+        let v = u64::from_le_bytes(self.buf[self.pos..end].try_into().unwrap());
+        self.pos = end;
         Ok(v)
     }
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
-        if self.pos + len > self.buf.len() { return Err("eof bytes"); }
-        let s = &self.buf[self.pos..self.pos + len];
-        self.pos += len;
+        let end = self.pos.checked_add(len).ok_or("eof bytes")?;
+        if end > self.buf.len() { return Err("eof bytes"); }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
     fn read_fp(&mut self, count: usize) -> Result<Vec<Fp>, &'static str> {
@@ -830,6 +834,12 @@ pub fn whir_prove_chained(
             w_out.push_bytes(&sib_bytes);
             merkle_bytes_total += w_out.buf.len() - before_m;
         }
+    }
+
+    // Wipe folded witness polynomial buffers before returning!
+    zeroize_fp4(&mut cur_coeffs);
+    if let PrevCodeword::ExtFp4(mut c_prev, _, _, _) = prev_cw {
+        zeroize_fp4(&mut c_prev);
     }
 
     let prove_ms = t_prove.elapsed().as_secs_f64() * 1000.0;
@@ -1467,6 +1477,12 @@ pub fn whir_prove_batch2(
         merkle_bytes_total += w_out.buf.len() - before_m;
     } else {
         unreachable!();
+    }
+
+    // Wipe folded witness polynomial buffers before returning!
+    zeroize_fp4(&mut cur_coeffs);
+    if let PrevCw::SingleExt(mut c_prev, _, _, _) = prev_cw {
+        zeroize_fp4(&mut c_prev);
     }
 
     let prove_ms = t_prove.elapsed().as_secs_f64() * 1000.0;
