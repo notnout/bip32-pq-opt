@@ -422,27 +422,27 @@ theorem zk_subcube_distinct_f1_indices {c1 c2 k0 : Nat}
     1. Data capacity (`507,904`) strictly accommodates the full BIP-86 circuit (`500,352` slots).
     2. Layer-1 Round-0 per-residue `Fp` blinds: `256 > 4 * 30` (`k_0 = 6`), `128 ≥ 2 * 64` (`k_0 = 7`).
     3. Layer-1 Round-0 `Fp` kernel dims orthogonal to `f_1` (`12,288`) `> 4 * 2000` Round-0 eqs.
-    4. Layer-2 `f_1` multi-round `Uniform(F_{p^4})` blinds (`1,024`) strictly exceed optimizer cap (`960`)
-       and active schedules (`pq100 = 724`, `cl128 = 786`, `cap128 ≤ 520`). -/
+    4. Layer-2 `f_1` multi-round `Uniform(F_{p^5})` blinds (`1,024`) strictly exceed optimizer cap (`960`)
+       and active schedules (`pq100 = 660`, `cl128 = 874`, `cap128 = 324`). -/
 theorem zk_blinding_capacity_margin :
-    500352 < 1024 * 496 ∧
+    500910 < 1024 * 496 ∧
     4 * 30 < 16384 / 64 ∧
     2 * 64 ≤ 16384 / 128 ∧
-    4 * 2000 < 1024 * (16 - 4) ∧
+    5 * 2000 < 1024 * (16 - 5) ∧
     960 < 1024 := by
   decide
 
 /-- **Multi-Round WHIR Joint-Rank Capacity Margin**: for ANY WHIR schedule obeying our optimizer
-    guard (`f1Rows ≤ 960`), the `1,024` independent `Uniform(F_{p^4})` blinds in `f_1` retain
+    guard (`f1Rows ≤ 960`), the `1,024` independent `Uniform(F_{p^5})` blinds in `f_1` retain
     `≥ 64` surplus degrees of freedom across Round-0 consistency, all intermediate/final cosets,
     all WHIR internal folding sumchecks, all OOD evaluations, AND `FinalPoly` combined! -/
 theorem zk_joint_rank_blinding_margin :
-    796 + 64 < 1024 ∧
+    660 + 64 < 1024 ∧
     874 + 64 < 1024 := by
   decide
 
 /-- Symbolic multi-round joint-rank surplus theorem: for ANY total revealed `f_1`-and-later
-    channel count `f1Rows ≤ 960`, strictly at least `64` independent `F_{p^4}` blinding columns
+    channel count `f1Rows ≤ 960`, strictly at least `64` independent `F_{p^5}` blinding columns
     remain unused out of `1,024`! -/
 theorem zk_joint_rank_margin_general {f1Rows : Nat} (hle : f1Rows ≤ 960) :
     64 ≤ 1024 - f1Rows := by
@@ -641,11 +641,11 @@ theorem merkle_node_iv_distinct_from_sha256_iv :
   decide
 
 /-!
-## Composed KoalaBear `F_{p^4}` Interactive Schwartz–Zippel & OOD Soundness Bounds
+## Composed KoalaBear `F_{p^5}` Interactive Schwartz–Zippel & OOD Soundness Bounds
 
-Machine-checks the exact integer composed field-soundness inequality over `|F_{p^4}| = p^4`
-(`p = 2^31 - 2^24 + 1 = 2,130,706,433`) summing EVERY interactive challenge step in the full
-`log_w = 19` Gruen Spartan-WHIR + 8-layer `LogUp-GKR` protocol (zero hand arithmetic!).
+Machine-checks the exact integer composed field-soundness inequality over `|F_{p^5}| = p^5`
+(`p = 2^31 - 2^24 + 1 = 2,130,706,433`, `p^5 ≈ 2^{154.94}`) summing EVERY interactive challenge
+step in the full `log_w = 19` Gruen Spartan-WHIR + 8-layer `LogUp-GKR` protocol (zero hand arithmetic!).
 -/
 
 def koalaP : Nat := 2 ^ 31 - 2 ^ 24 + 1
@@ -670,17 +670,17 @@ def szWhirInteractiveDeg : Nat := 19 * 2 + 64
 def totalInteractiveSzNumerator : Nat :=
   szLogUpDeg + szSc1Deg + szGkrDeg + szSc3Deg + szWhirInteractiveDeg
 
-/-- **Composed `F_{p^4}` Interactive Field Soundness (`> 105` bits):**
-    `totalInteractiveSzNumerator / p^4 < 2^(-105)` (`2^105 * 310,207 < p^4`), machine-checked in Lean 4! -/
-theorem koala_ext4_interactive_soundness_gt_105 :
-    2 ^ 105 * totalInteractiveSzNumerator < koalaP ^ 4 := by
+/-- **Composed `F_{p^5}` Interactive Field Soundness (`> 136` bits, ~`136.7` bits — clears 128b end-to-end!):**
+    `totalInteractiveSzNumerator / p^5 < 2^(-136)` (`2^136 * 310,207 < p^5`), machine-checked in Lean 4! -/
+theorem koala_ext5_interactive_soundness_gt_136 :
+    2 ^ 136 * totalInteractiveSzNumerator < koalaP ^ 5 := by
   decide
 
-/-- **Two-Sample Out-of-Domain Soundness (`> 200` bits):**
-    for `s = 2` independent OOD samples drawn from `F_{p^4} \ F_p` on a degree `< 2^19` polynomial,
-    `(2^19 / (p^4 - p))^2 < 2^(-200)`, machine-checked directly in Lean 4! -/
-theorem koala_ext4_ood2_soundness_gt_200 :
-    2 ^ 200 * (2 ^ 19) ^ 2 < (koalaP ^ 4 - koalaP) ^ 2 := by
+/-- **Two-Sample Out-of-Domain Soundness (`> 270` bits):**
+    for `s = 2` independent OOD samples drawn from `F_{p^5} \ F_p` on a degree `< 2^19` polynomial,
+    `(2^19 / (p^5 - p))^2 < 2^(-270)` (`(2^135)^2 * (2^19)^2 < (p^5 - p)^2`), machine-checked in Lean 4! -/
+theorem koala_ext5_ood2_soundness_gt_270 :
+    (2 ^ 135) ^ 2 * (2 ^ 19) ^ 2 < (koalaP ^ 5 - koalaP) ^ 2 := by
   decide
 
 end Bip32PqLean.WhirSoundness

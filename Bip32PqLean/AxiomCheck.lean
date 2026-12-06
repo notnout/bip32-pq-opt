@@ -35,6 +35,10 @@ Printed during `./scripts/loop.sh` to guarantee zero `sorryAx` and zero `Lean.of
 #print axioms Bip32PqLean.KoalaBear.koala_barrett_mul_exact
 #print axioms Bip32PqLean.KoalaBear.koala_mont_constants_spec
 #print axioms Bip32PqLean.KoalaBear.koala_mont_mul_exact
+#print axioms Bip32PqLean.KoalaBear.koala_fp5_4term_sum_no_overflow
+#print axioms Bip32PqLean.KoalaBear.koala_barrett_u64_exact
+#print axioms Bip32PqLean.KoalaBear.koala_fp5_frob_tables_exact
+#print axioms Bip32PqLean.KoalaBear.koala_fp5_rabin_irreducibility_cert
 #print axioms Bip32PqLean.LogUpGkr.logup_gkr_4ary_gate_exact
 #print axioms Bip32PqLean.LogUpGkr.logup_gkr_5ary_gate_exact
 #print axioms Bip32PqLean.LogUpGkr.logup_gkr_nonzero_denom_4
@@ -87,8 +91,8 @@ Printed during `./scripts/loop.sh` to guarantee zero `sorryAx` and zero `Lean.of
 #print axioms Bip32PqLean.WhirSoundness.cfs17_round_sum_exact
 #print axioms Bip32PqLean.WhirSoundness.cfs17_round_folding_exact
 #print axioms Bip32PqLean.WhirSoundness.merkle_node_iv_distinct_from_sha256_iv
-#print axioms Bip32PqLean.WhirSoundness.koala_ext4_interactive_soundness_gt_105
-#print axioms Bip32PqLean.WhirSoundness.koala_ext4_ood2_soundness_gt_200
+#print axioms Bip32PqLean.WhirSoundness.koala_ext5_interactive_soundness_gt_136
+#print axioms Bip32PqLean.WhirSoundness.koala_ext5_ood2_soundness_gt_270
 #print axioms Bip32PqLean.GeneratedCert.frontierPq100Johnson_sound
 #print axioms Bip32PqLean.GeneratedCert.frontierCl128Johnson_sound
 #print axioms Bip32PqLean.GeneratedCert.frontierCl128Capacity_sound

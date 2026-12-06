@@ -1,6 +1,6 @@
 //! Domain-separated SHA-256 Fiat-Shamir Transcript + 18-Core ARMv8 `FEAT_SHA256` PoW Grinder!
 
-use crate::koala::{Fp, Fp4, KOALA_P};
+use crate::koala::{Fp, Fp5, KOALA_P};
 use crate::sha::sha256;
 use crate::sha_hw::sha256_compress_fast;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,9 +35,9 @@ impl Transcript {
         self.counter = 0;
     }
 
-    pub fn absorb_fp4(&mut self, tag: u8, x: Fp4) {
-        let mut bytes = [0u8; 16];
-        for i in 0..4 {
+    pub fn absorb_fp5(&mut self, tag: u8, x: Fp5) {
+        let mut bytes = [0u8; 20];
+        for i in 0..5 {
             bytes[4 * i..4 * i + 4].copy_from_slice(&x.0[i].0.to_le_bytes());
         }
         self.absorb_bytes(tag, &bytes);
@@ -73,9 +73,10 @@ impl Transcript {
         }
     }
 
-    /// Squeeze a uniform `Fp4` challenge element via unbiased rejection sampling.
-    pub fn challenge_fp4(&mut self) -> Fp4 {
-        Fp4([
+    /// Squeeze a uniform `Fp5` challenge element via unbiased rejection sampling.
+    pub fn challenge_fp5(&mut self) -> Fp5 {
+        Fp5([
+            self.challenge_fp(),
             self.challenge_fp(),
             self.challenge_fp(),
             self.challenge_fp(),
@@ -83,12 +84,12 @@ impl Transcript {
         ])
     }
 
-    /// Squeeze a uniform nonzero `Fp4` challenge element (`∈ F_{p^4} \ {0}`) via unbiased rejection sampling.
+    /// Squeeze a uniform nonzero `Fp5` challenge element (`∈ F_{p^5} \ {0}`) via unbiased rejection sampling.
     /// Used for Gruen's `eq`-factored sumcheck weights `tau_i` so `tau_i^{-1}` is always well-defined.
-    pub fn challenge_fp4_nonzero(&mut self) -> Fp4 {
+    pub fn challenge_fp5_nonzero(&mut self) -> Fp5 {
         loop {
-            let v = self.challenge_fp4();
-            if v != Fp4::ZERO {
+            let v = self.challenge_fp5();
+            if v != Fp5::ZERO {
                 return v;
             }
         }

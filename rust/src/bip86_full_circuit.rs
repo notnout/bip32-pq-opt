@@ -814,7 +814,7 @@ mod tests {
         let g_table = WindowedGTable8::build();
         for seed_len in 16usize..=64 {
             let n_words = (seed_len + 7) / 8;
-            let expected_sc3 = 500_172 + 33 * (n_words - 2);
+            let expected_sc3 = 500_517 + 33 * (n_words - 2);
             for claim_ver in [1u32, 2u32] {
                 let cs = build_verifier_bip86_circuit_structure(seed_len, claim_ver, &g_table);
                 let lay = ZkPolyLayout::compute(&cs);

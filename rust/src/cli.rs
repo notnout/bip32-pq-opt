@@ -40,7 +40,7 @@ fn parse_profile(name: &str) -> Result<ProfileSpec, String> {
     match name {
         "pq100" | "pq100-johnson" => Ok(ProfileSpec {
             name: "pq100",
-            description: "100-bit PQ-QROM query-round Johnson bound + union margin (256-bit SHA-256, ~105.7-bit F_p^4 field soundness, true ZK)",
+            description: "100-bit PQ-QROM query-round Johnson bound + union margin (256-bit SHA-256, ~136.7-bit F_p^5 field soundness, true ZK)",
             regime: Regime::JohnsonBound,
             model: SecurityModel::QuantumQROM,
             target_bits: 100,
@@ -48,7 +48,7 @@ fn parse_profile(name: &str) -> Result<ProfileSpec, String> {
         }),
         "cl128" | "cl128-johnson" => Ok(ProfileSpec {
             name: "cl128",
-            description: "128-bit Classical ROM query-round Johnson bound + union margin (256-bit SHA-256, ~105.7-bit F_p^4 field soundness, true ZK)",
+            description: "128-bit Classical ROM end-to-end Johnson bound + union margin (256-bit SHA-256, ~136.7-bit F_p^5 field soundness, true ZK)",
             regime: Regime::JohnsonBound,
             model: SecurityModel::ClassicalROM,
             target_bits: 128,
@@ -56,7 +56,7 @@ fn parse_profile(name: &str) -> Result<ProfileSpec, String> {
         }),
         "cap128" | "cl128-capacity" => Ok(ProfileSpec {
             name: "cap128",
-            description: "128-bit Classical ROM query-round Capacity bound + union margin (192-bit SHA-256, ~105.7-bit F_p^4 field soundness, true ZK)",
+            description: "128-bit Classical ROM end-to-end Capacity bound + union margin (192-bit SHA-256, ~136.7-bit F_p^5 field soundness, true ZK)",
             regime: Regime::CapacityBound,
             model: SecurityModel::ClassicalROM,
             target_bits: 128,
@@ -163,7 +163,7 @@ fn render_claim_json(
     let mut s = String::new();
     s.push_str("{\n");
     s.push_str(&format!("  \"schema_version\": {},\n", claim_version));
-    s.push_str("  \"prover_system\": \"bip32-pq-opt/zk-spartan-logup-gkr-whir-v5\",\n");
+    s.push_str("  \"prover_system\": \"bip32-pq-opt/zk-spartan-logup-gkr-whir-v6-fp5\",\n");
     s.push_str(&format!("  \"security_profile\": \"{}\",\n", profile.name));
     s.push_str(&format!("  \"security_description\": \"{}\",\n", profile.description));
     s.push_str(&format!("  \"claim_version\": {},\n", claim_version));
@@ -180,7 +180,7 @@ fn render_claim_json(
     s.push_str(&format!("  \"journal_hex\": \"{}\",\n", journal_hex));
     s.push_str(&format!("  \"journal_size_bytes\": {},\n", journal.len()));
     s.push_str(&format!("  \"proof_seal_bytes\": {},\n", proof_bytes));
-    s.push_str("  \"receipt_encoding\": \"raw-zk-spartan-gkr-whir-v5\",\n");
+    s.push_str("  \"receipt_encoding\": \"raw-zk-spartan-gkr-whir-v6-fp5\",\n");
     s.push_str(&format!("  \"whir_num_vars\": {},\n", cfg.num_vars));
     s.push_str(&format!("  \"whir_digest_bytes\": {},\n", cfg.digest_bytes));
     s.push_str(&format!("  \"whir_ood_samples\": {},\n", cfg.ood_samples));

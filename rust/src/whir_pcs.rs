@@ -1,16 +1,16 @@
 //! Real End-to-End WHIR Multilinear Polynomial Commitment Scheme (`ePrint 2024/1586`):
-//! - KoalaBear `F_p` (`p = 2^31 - 2^24 + 1`) + irreducible `F_{p^4} = F_p[X]/(X^4 - 3)`
+//! - KoalaBear `F_p` (`p = 2^31 - 2^24 + 1`) + irreducible `F_{p^5} = F_p[X]/(X^4 - 3)`
 //! - Parallel 18-core DIF Bit-Reversed Radix-2 NTT (zero bit-reversal shuffle!)
 //! - 18-core ARMv8 `FEAT_SHA256` Octopus Merged Merkle Trees + PoW Grinding
-//! - Degree-2 compressed sumcheck `(g(0), g(2))` + tight 31-bit/124-bit field packing
+//! - Degree-2 compressed sumcheck `(g(0), g(2))` + tight 31-bit/155-bit field packing
 //! - Complete binary serialization -> independent byte-level verifier -> 6 adversarial forgery tests!
 
 use crate::koala::{
-    build_twiddles_mont, eval_bitrev_coset_fp, eval_bitrev_coset_fp4, fold_bitrev_coset,
-    ntt_dif_fp4_coset_into, ntt_dif_fp_coset_into, pack_fp4_slice, pack_fp_slice, unpack_fp4_slice, unpack_fp_slice, Fp, Fp4,
+    build_twiddles_mont, eval_bitrev_coset_fp, eval_bitrev_coset_fp5, fold_bitrev_coset,
+    ntt_dif_fp5_coset_into, ntt_dif_fp_coset_into, pack_fp5_slice, pack_fp_slice, unpack_fp5_slice, unpack_fp_slice, Fp, Fp5,
 };
 use crate::octopus_merkle::{hash_leaf_hw, verify_octopus, OctopusMerkleTree};
-use crate::rng::zeroize_fp4;
+use crate::rng::zeroize_fp5;
 use crate::transcript::Transcript;
 use std::thread;
 use std::time::Instant;
@@ -52,10 +52,10 @@ pub struct WhirBenchResult {
 // ============================================================================
 
 /// Build table `w[b] = prod_{i=0..m-1} z[i]^{b_i}` of length `2^m`.
-fn build_pow_eq_table(z: &[Fp4]) -> Vec<Fp4> {
+fn build_pow_eq_table(z: &[Fp5]) -> Vec<Fp5> {
     let m = z.len();
     let mut w = Vec::with_capacity(1usize << m);
-    w.push(Fp4::ONE);
+    w.push(Fp5::ONE);
     for &zi in z {
         let cur_len = w.len();
         for idx in 0..cur_len {
@@ -67,7 +67,7 @@ fn build_pow_eq_table(z: &[Fp4]) -> Vec<Fp4> {
 }
 
 /// Add `scale * pow_eq_table(pow_vec(y, m))` into `w` in-place (parallelized for large `m`).
-fn add_univariate_weight(w: &mut [Fp4], y: Fp4, scale: Fp4) {
+fn add_univariate_weight(w: &mut [Fp5], y: Fp5, scale: Fp5) {
     let m = w.len().trailing_zeros() as usize;
     let mut pows = Vec::with_capacity(m);
     let mut cur = y;
@@ -91,18 +91,18 @@ fn add_univariate_weight(w: &mut [Fp4], y: Fp4, scale: Fp4) {
 }
 
 /// Direct multilinear evaluation `f(z) = sum_b coeffs[b] * prod_i z[i]^{b_i}`.
-pub fn eval_multilinear_fp(coeffs: &[Fp], z: &[Fp4]) -> Fp4 {
+pub fn eval_multilinear_fp(coeffs: &[Fp], z: &[Fp5]) -> Fp5 {
     let w = build_pow_eq_table(z);
-    let mut acc = Fp4::ZERO;
+    let mut acc = Fp5::ZERO;
     for (&c, &wi) in coeffs.iter().zip(w.iter()) {
         acc += wi.scale_fp(c);
     }
     acc
 }
 
-pub fn eval_multilinear_fp4(coeffs: &[Fp4], z: &[Fp4]) -> Fp4 {
+pub fn eval_multilinear_fp5(coeffs: &[Fp5], z: &[Fp5]) -> Fp5 {
     let w = build_pow_eq_table(z);
-    let mut acc = Fp4::ZERO;
+    let mut acc = Fp5::ZERO;
     for (&c, &wi) in coeffs.iter().zip(w.iter()) {
         acc += c * wi;
     }
@@ -110,8 +110,8 @@ pub fn eval_multilinear_fp4(coeffs: &[Fp4], z: &[Fp4]) -> Fp4 {
 }
 
 /// Evaluate univariate polynomial `hat_f(y) = sum_b coeffs[b] * y^b` via Horner's rule.
-fn eval_univariate_fp4(coeffs: &[Fp4], y: Fp4) -> Fp4 {
-    let mut acc = Fp4::ZERO;
+fn eval_univariate_fp5(coeffs: &[Fp5], y: Fp5) -> Fp5 {
+    let mut acc = Fp5::ZERO;
     for &c in coeffs.iter().rev() {
         acc = acc * y + c;
     }
@@ -120,9 +120,9 @@ fn eval_univariate_fp4(coeffs: &[Fp4], y: Fp4) -> Fp4 {
 
 /// Exact Lagrange evaluation of degree-2 polynomial `g` at `alpha` from `(g(0), g(1), g(2))`.
 #[inline]
-fn eval_deg2_from_012(g0: Fp4, g1: Fp4, g2: Fp4, alpha: Fp4) -> Fp4 {
-    let one = Fp4::ONE;
-    let two = Fp4::from_fp(Fp::TWO);
+fn eval_deg2_from_012(g0: Fp5, g1: Fp5, g2: Fp5, alpha: Fp5) -> Fp5 {
+    let one = Fp5::ONE;
+    let two = Fp5::from_fp(Fp::TWO);
     let inv2 = Fp::INV_TWO;
     let a_m1 = alpha - one;
     let a_m2 = alpha - two;
@@ -134,19 +134,19 @@ fn eval_deg2_from_012(g0: Fp4, g1: Fp4, g2: Fp4, alpha: Fp4) -> Fp4 {
 
 /// Run `k` sumcheck rounds on `(coeffs, weight)`, folding LSB variable each round (18-core parallel for large `half`).
 fn run_sumcheck_rounds(
-    coeffs: &mut Vec<Fp4>,
-    weight: &mut Vec<Fp4>,
-    cur_sum: &mut Fp4,
+    coeffs: &mut Vec<Fp5>,
+    weight: &mut Vec<Fp5>,
+    cur_sum: &mut Fp5,
     k: u32,
     transcript: &mut Transcript,
-    sc_polys: &mut Vec<(Fp4, Fp4)>,
-) -> Vec<Fp4> {
+    sc_polys: &mut Vec<(Fp5, Fp5)>,
+) -> Vec<Fp5> {
     let mut alphas = Vec::with_capacity(k as usize);
     let nt = thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(18);
     for _ in 0..k {
         let half = coeffs.len() / 2;
         let (g0, g1, g2) = if half < 4096 {
-            let (mut g0, mut g1, mut g2) = (Fp4::ZERO, Fp4::ZERO, Fp4::ZERO);
+            let (mut g0, mut g1, mut g2) = (Fp5::ZERO, Fp5::ZERO, Fp5::ZERO);
             for j in 0..half {
                 let c0 = coeffs[2 * j]; let c1 = coeffs[2 * j + 1];
                 let w0 = weight[2 * j]; let w1 = weight[2 * j + 1];
@@ -164,7 +164,7 @@ fn run_sumcheck_rounds(
                         let lo = t * chunk;
                         let hi = ((t + 1) * chunk).min(half);
                         s.spawn(move || {
-                            let (mut g0, mut g1, mut g2) = (Fp4::ZERO, Fp4::ZERO, Fp4::ZERO);
+                            let (mut g0, mut g1, mut g2) = (Fp5::ZERO, Fp5::ZERO, Fp5::ZERO);
                             for j in lo..hi {
                                 let c0 = cr[2 * j]; let c1 = cr[2 * j + 1];
                                 let w0 = wr[2 * j]; let w1 = wr[2 * j + 1];
@@ -176,7 +176,7 @@ fn run_sumcheck_rounds(
                         })
                     })
                     .collect();
-                let mut tot = (Fp4::ZERO, Fp4::ZERO, Fp4::ZERO);
+                let mut tot = (Fp5::ZERO, Fp5::ZERO, Fp5::ZERO);
                 for h in handles {
                     let x = h.join().unwrap();
                     tot.0 += x.0; tot.1 += x.1; tot.2 += x.2;
@@ -187,14 +187,14 @@ fn run_sumcheck_rounds(
         debug_assert_eq!(g0 + g1, *cur_sum, "sumcheck round invariant broken!");
 
         sc_polys.push((g0, g2));
-        transcript.absorb_fp4(0x10, g0);
-        transcript.absorb_fp4(0x11, g2);
-        let alpha = transcript.challenge_fp4();
+        transcript.absorb_fp5(0x10, g0);
+        transcript.absorb_fp5(0x11, g2);
+        let alpha = transcript.challenge_fp5();
         alphas.push(alpha);
 
         *cur_sum = eval_deg2_from_012(g0, g1, g2, alpha);
 
-        let one_minus_a = Fp4::ONE - alpha;
+        let one_minus_a = Fp5::ONE - alpha;
         if half < 8192 {
             let mut next_c = Vec::with_capacity(half);
             let mut next_w = Vec::with_capacity(half);
@@ -205,8 +205,8 @@ fn run_sumcheck_rounds(
             *coeffs = next_c;
             *weight = next_w;
         } else {
-            let mut next_c = vec![Fp4::ZERO; half];
-            let mut next_w = vec![Fp4::ZERO; half];
+            let mut next_c = vec![Fp5::ZERO; half];
+            let mut next_w = vec![Fp5::ZERO; half];
             let chunk = (half + nt - 1) / nt;
             let (cr, wr) = (coeffs.as_slice(), weight.as_slice());
             thread::scope(|s| {
@@ -282,11 +282,11 @@ fn commit_fp_multicoset_streaming(
     OctopusMerkleTree::from_leaf_hashes(leaf_hashes, digest_bytes)
 }
 
-/// Streaming Multi-Coset Extension-Field (`Fp4`) WHIR Commitment:
+/// Streaming Multi-Coset Extension-Field (`Fp5`) WHIR Commitment:
 /// evaluates and hashes one `<= 2^24` coset (`256 MB`) at a time instead of materializing
-/// a full `2^26` (`1.07 GB`) `Fp4` codeword buffer!
-fn commit_fp4_multicoset_streaming(
-    coeffs: &[Fp4],
+/// a full `2^26` (`1.07 GB`) `Fp5` codeword buffer!
+fn commit_fp5_multicoset_streaming(
+    coeffs: &[Fp5],
     domain_log2: u32,
     fold_k: u32,
     digest_bytes: usize,
@@ -305,11 +305,11 @@ fn commit_fp4_multicoset_streaming(
     let sub_len = 1usize << sub_log2;
     let leaves_per_coset = sub_len / coset_sz;
     let tw_mont = build_twiddles_mont(sub_log2);
-    let mut buf = vec![Fp4::ZERO; sub_len];
+    let mut buf = vec![Fp5::ZERO; sub_len];
     let mut leaf_hashes = vec![[0u8; 32]; total_leaves];
 
     for c in 0..num_cosets {
-        ntt_dif_fp4_coset_into(coeffs, c, &mut buf, &tw_mont);
+        ntt_dif_fp5_coset_into(coeffs, c, &mut buf, &tw_mont);
         let h_slice = &mut leaf_hashes[c * leaves_per_coset..(c + 1) * leaves_per_coset];
         let chunk_sz = (leaves_per_coset + n_threads - 1) / n_threads;
         let buf_ref = &buf;
@@ -317,11 +317,11 @@ fn commit_fp4_multicoset_streaming(
             for (t_idx, h_chunk) in h_slice.chunks_mut(chunk_sz).enumerate() {
                 let start = t_idx * chunk_sz;
                 s.spawn(move || {
-                    let mut packed = Vec::with_capacity((coset_sz * 4 * 31 + 7) / 8);
+                    let mut packed = Vec::with_capacity((coset_sz * 5 * 31 + 7) / 8);
                     for (off, dst) in h_chunk.iter_mut().enumerate() {
                         let local_i = start + off;
                         packed.clear();
-                        pack_fp4_slice(
+                        pack_fp5_slice(
                             &buf_ref[local_i * coset_sz..(local_i + 1) * coset_sz],
                             &mut packed,
                         );
@@ -364,17 +364,17 @@ fn eval_queried_cosets_fp(
     out
 }
 
-/// On-demand evaluation of ONLY the `<= 19` queried Round 1+ `Fp4` cosets directly from `coeffs`.
-fn eval_queried_cosets_fp4(
-    coeffs: &[Fp4],
+/// On-demand evaluation of ONLY the `<= 19` queried Round 1+ `Fp5` cosets directly from `coeffs`.
+fn eval_queried_cosets_fp5(
+    coeffs: &[Fp5],
     sorted_idx: &[usize],
     domain_log2: u32,
     fold_k: u32,
-) -> Vec<Vec<Fp4>> {
+) -> Vec<Vec<Fp5>> {
     if sorted_idx.len() <= 2 || coeffs.len() < 4096 {
         return sorted_idx
             .iter()
-            .map(|&idx| eval_bitrev_coset_fp4(coeffs, idx, domain_log2, fold_k))
+            .map(|&idx| eval_bitrev_coset_fp5(coeffs, idx, domain_log2, fold_k))
             .collect();
     }
     let mut out = vec![Vec::new(); sorted_idx.len()];
@@ -384,7 +384,7 @@ fn eval_queried_cosets_fp4(
         for (idx_ch, out_ch) in sorted_idx.chunks(chunk).zip(out.chunks_mut(chunk)) {
             s.spawn(move || {
                 for (&idx, dst) in idx_ch.iter().zip(out_ch.iter_mut()) {
-                    *dst = eval_bitrev_coset_fp4(coeffs, idx, domain_log2, fold_k);
+                    *dst = eval_bitrev_coset_fp5(coeffs, idx, domain_log2, fold_k);
                 }
             });
         }
@@ -406,7 +406,7 @@ impl ProofWriter {
     fn push_u64(&mut self, v: u64) { self.buf.extend_from_slice(&v.to_le_bytes()); }
     fn push_bytes(&mut self, b: &[u8]) { self.buf.extend_from_slice(b); }
     fn push_fp(&mut self, elems: &[Fp]) { pack_fp_slice(elems, &mut self.buf); }
-    fn push_fp4(&mut self, elems: &[Fp4]) { pack_fp4_slice(elems, &mut self.buf); }
+    fn push_fp5(&mut self, elems: &[Fp5]) { pack_fp5_slice(elems, &mut self.buf); }
 }
 
 struct ProofReader<'a> {
@@ -442,8 +442,8 @@ impl<'a> ProofReader<'a> {
         self.pos += used;
         Ok(v)
     }
-    fn read_fp4(&mut self, count: usize) -> Result<Vec<Fp4>, &'static str> {
-        let (v, used) = unpack_fp4_slice(&self.buf[self.pos..], count).ok_or("bad packed fp4")?;
+    fn read_fp5(&mut self, count: usize) -> Result<Vec<Fp5>, &'static str> {
+        let (v, used) = unpack_fp5_slice(&self.buf[self.pos..], count).ok_or("bad packed fp5")?;
         self.pos += used;
         Ok(v)
     }
@@ -492,12 +492,12 @@ fn absorb_whir_config(tr: &mut Transcript, cfg: &WhirConfig) {
     tr.absorb_bytes(0x05, &buf);
 }
 
-/// Sample a uniform OOD evaluation point `z ∈ F_{p^4} \ F_p` (strictly disjoint from evaluation domain `L ⊂ F_p`!).
+/// Sample a uniform OOD evaluation point `z ∈ F_{p^5} \ F_p` (strictly disjoint from evaluation domain `L ⊂ F_p`!).
 #[inline]
-fn challenge_ood_fp4(tr: &mut Transcript) -> Fp4 {
+fn challenge_ood_fp5(tr: &mut Transcript) -> Fp5 {
     loop {
-        let z = tr.challenge_fp4();
-        if z.0[1] != Fp::ZERO || z.0[2] != Fp::ZERO || z.0[3] != Fp::ZERO {
+        let z = tr.challenge_fp5();
+        if z.0[1] != Fp::ZERO || z.0[2] != Fp::ZERO || z.0[3] != Fp::ZERO || z.0[4] != Fp::ZERO {
             return z;
         }
     }
@@ -509,8 +509,8 @@ pub fn whir_prove(
     journal: &[u8],
     coeffs0: &[Fp],
     tree0: &OctopusMerkleTree,
-    z: &[Fp4],
-    claimed_v: Fp4,
+    z: &[Fp5],
+    claimed_v: Fp5,
 ) -> (Vec<u8>, WhirBenchResult) {
     let mut tr = Transcript::new(b"bip32-pq-zkp:whir-pcs:v2");
     tr.absorb_bytes(0x01, journal);
@@ -525,9 +525,9 @@ pub fn whir_prove_chained(
     tr: &mut Transcript,
     coeffs0: &[Fp],
     tree0: &OctopusMerkleTree,
-    z: &[Fp4],
-    claimed_v: Fp4,
-    extra_sparse: Option<(&[(usize, Fp4)], Fp4)>,
+    z: &[Fp5],
+    claimed_v: Fp5,
+    extra_sparse: Option<(&[(usize, Fp5)], Fp5)>,
 ) -> (Vec<u8>, WhirBenchResult) {
     let t_prove = Instant::now();
     let num_rounds = cfg.fold_ks.len();
@@ -540,9 +540,9 @@ pub fn whir_prove_chained(
     let root0 = tree0.root();
     tr.absorb_bytes(0x02, &root0[0..cfg.digest_bytes]);
     for &zi in z {
-        tr.absorb_fp4(0x03, zi);
+        tr.absorb_fp5(0x03, zi);
     }
-    tr.absorb_fp4(0x04, claimed_v);
+    tr.absorb_fp5(0x04, claimed_v);
 
     let mut w_out = ProofWriter::new();
     let mut merkle_bytes_total = 0usize;
@@ -551,12 +551,12 @@ pub fn whir_prove_chained(
     let mut unique_queries_per_round = Vec::with_capacity(num_rounds);
     let mut siblings_per_round = Vec::with_capacity(num_rounds);
 
-    let mut cur_coeffs: Vec<Fp4> = coeffs0.iter().map(|&c| Fp4::from_fp(c)).collect();
+    let mut cur_coeffs: Vec<Fp5> = coeffs0.iter().map(|&c| Fp5::from_fp(c)).collect();
     let mut cur_weight = build_pow_eq_table(z);
     let mut cur_sum = claimed_v;
     if let Some((terms, extra_val)) = extra_sparse {
-        tr.absorb_fp4(0x06, extra_val);
-        let gamma_extra = tr.challenge_fp4();
+        tr.absorb_fp5(0x06, extra_val);
+        let gamma_extra = tr.challenge_fp5();
         for &(idx, coeff) in terms {
             cur_weight[idx] += gamma_extra * coeff;
         }
@@ -568,7 +568,7 @@ pub fn whir_prove_chained(
     // (holds ONLY `coeffs` = 4 MB / 256 KB / 16 KB instead of `537 MB` / `1.07 GB` codewords!)
     enum PrevCodeword<'a> {
         BaseFp(&'a [Fp], &'a OctopusMerkleTree, u32, u32), // (coeffs, tree, domain_log2, fold_k)
-        ExtFp4(Vec<Fp4>, OctopusMerkleTree, u32, u32),
+        ExtFp5(Vec<Fp5>, OctopusMerkleTree, u32, u32),
     }
     let mut prev_cw = PrevCodeword::BaseFp(
         coeffs0,
@@ -588,9 +588,9 @@ pub fn whir_prove_chained(
             tr,
             &mut sc_polys,
         );
-        let flat: Vec<Fp4> = sc_polys.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let flat: Vec<Fp5> = sc_polys.iter().flat_map(|&(a, b)| [a, b]).collect();
         let before = w_out.buf.len();
-        w_out.push_fp4(&flat);
+        w_out.push_fp5(&flat);
         sumcheck_ood_bytes_total += w_out.buf.len() - before;
         cur_vars -= cfg.fold_ks[0];
         alphas
@@ -600,7 +600,7 @@ pub fn whir_prove_chained(
     for r in 1..num_rounds {
         let domain_log2_r = cur_vars + cfg.inv_rate_log2s[r];
         let coeffs_r_saved = cur_coeffs.clone();
-        let tree_r = commit_fp4_multicoset_streaming(&cur_coeffs, domain_log2_r, cfg.fold_ks[r], cfg.digest_bytes);
+        let tree_r = commit_fp5_multicoset_streaming(&cur_coeffs, domain_log2_r, cfg.fold_ks[r], cfg.digest_bytes);
         let root_r = tree_r.root();
 
         // Commit root_r
@@ -612,14 +612,14 @@ pub fn whir_prove_chained(
         let mut ood_pts = Vec::with_capacity(cfg.ood_samples);
         let mut ood_vals = Vec::with_capacity(cfg.ood_samples);
         for _ in 0..cfg.ood_samples {
-            let z_ood = challenge_ood_fp4(tr);
-            let v_ood = eval_univariate_fp4(&cur_coeffs, z_ood);
+            let z_ood = challenge_ood_fp5(tr);
+            let v_ood = eval_univariate_fp5(&cur_coeffs, z_ood);
             ood_pts.push(z_ood);
             ood_vals.push(v_ood);
         }
-        w_out.push_fp4(&ood_vals);
+        w_out.push_fp5(&ood_vals);
         for &v in &ood_vals {
-            tr.absorb_fp4(0x21, v);
+            tr.absorb_fp5(0x21, v);
         }
 
         // PoW Grinding + STIR Shift Queries into `prev_cw` (round r - 1)
@@ -642,9 +642,9 @@ pub fn whir_prove_chained(
                 let mut s_vals = Vec::with_capacity(sorted_idx.len());
                 for (&idx, slice) in sorted_idx.iter().zip(queried_leaves.iter()) {
                     all_leaf_elems.extend_from_slice(slice);
-                    let as_fp4: Vec<Fp4> = slice.iter().map(|&x| Fp4::from_fp(x)).collect();
-                    let (folded_val, y_pt) = fold_bitrev_coset(&as_fp4, idx, *dom_p, &prev_alphas);
-                    s_pts.push(Fp4::from_fp(y_pt));
+                    let as_fp5: Vec<Fp5> = slice.iter().map(|&x| Fp5::from_fp(x)).collect();
+                    let (folded_val, y_pt) = fold_bitrev_coset(&as_fp5, idx, *dom_p, &prev_alphas);
+                    s_pts.push(Fp5::from_fp(y_pt));
                     s_vals.push(folded_val);
                 }
                 w_out.push_fp(&all_leaf_elems);
@@ -656,14 +656,14 @@ pub fn whir_prove_chained(
                 merkle_bytes_total += w_out.buf.len() - before_m;
                 (s_pts, s_vals)
             }
-            PrevCodeword::ExtFp4(coeffs_p, tree_p, dom_p, k_p) => {
+            PrevCodeword::ExtFp5(coeffs_p, tree_p, dom_p, k_p) => {
                 let raw_idx = tr.challenge_indices(cfg.queries[r - 1], tree_p.height);
                 let (sorted_idx, sib_bytes, n_sib) = tree_p.open_octopus(&raw_idx);
                 unique_queries_per_round.push(sorted_idx.len());
                 siblings_per_round.push(n_sib);
 
                 let coset_sz = 1usize << *k_p;
-                let queried_leaves = eval_queried_cosets_fp4(coeffs_p, &sorted_idx, *dom_p, *k_p);
+                let queried_leaves = eval_queried_cosets_fp5(coeffs_p, &sorted_idx, *dom_p, *k_p);
                 let before_l = w_out.buf.len();
                 let mut all_leaf_elems = Vec::with_capacity(sorted_idx.len() * coset_sz);
                 let mut s_pts = Vec::with_capacity(sorted_idx.len());
@@ -671,10 +671,10 @@ pub fn whir_prove_chained(
                 for (&idx, slice) in sorted_idx.iter().zip(queried_leaves.iter()) {
                     all_leaf_elems.extend_from_slice(slice);
                     let (folded_val, y_pt) = fold_bitrev_coset(slice, idx, *dom_p, &prev_alphas);
-                    s_pts.push(Fp4::from_fp(y_pt));
+                    s_pts.push(Fp5::from_fp(y_pt));
                     s_vals.push(folded_val);
                 }
-                w_out.push_fp4(&all_leaf_elems);
+                w_out.push_fp5(&all_leaf_elems);
                 leaf_bytes_total += w_out.buf.len() - before_l;
 
                 let before_m = w_out.buf.len();
@@ -686,7 +686,7 @@ pub fn whir_prove_chained(
         };
 
         // Batch all OOD + STIR shift constraints into running sumcheck via random gamma!
-        let gamma = tr.challenge_fp4();
+        let gamma = tr.challenge_fp5();
         let mut g_pow = gamma;
         for (&pt, &val) in ood_pts.iter().zip(ood_vals.iter()) {
             add_univariate_weight(&mut cur_weight, pt, g_pow);
@@ -709,21 +709,21 @@ pub fn whir_prove_chained(
             tr,
             &mut sc_polys,
         );
-        let flat: Vec<Fp4> = sc_polys.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let flat: Vec<Fp5> = sc_polys.iter().flat_map(|&(a, b)| [a, b]).collect();
         let before_sc = w_out.buf.len();
-        w_out.push_fp4(&flat);
+        w_out.push_fp5(&flat);
         sumcheck_ood_bytes_total += w_out.buf.len() - before_sc;
         cur_vars -= cfg.fold_ks[r];
 
-        prev_cw = PrevCodeword::ExtFp4(coeffs_r_saved, tree_r, domain_log2_r, cfg.fold_ks[r]);
+        prev_cw = PrevCodeword::ExtFp5(coeffs_r_saved, tree_r, domain_log2_r, cfg.fold_ks[r]);
     }
 
     // Final Round: send final small polynomial `cur_coeffs` directly in the clear!
     let before_fp = w_out.buf.len();
-    w_out.push_fp4(&cur_coeffs);
+    w_out.push_fp5(&cur_coeffs);
     let final_poly_bytes = w_out.buf.len() - before_fp;
     for &c in &cur_coeffs {
-        tr.absorb_fp4(0x30, c);
+        tr.absorb_fp5(0x30, c);
     }
 
     // Final PoW + STIR queries into the last committed Merkle tree (`prev_cw`)!
@@ -752,19 +752,19 @@ pub fn whir_prove_chained(
             w_out.push_bytes(&sib_bytes);
             merkle_bytes_total += w_out.buf.len() - before_m;
         }
-        PrevCodeword::ExtFp4(coeffs_p, tree_p, dom_p, k_p) => {
+        PrevCodeword::ExtFp5(coeffs_p, tree_p, dom_p, k_p) => {
             let raw_idx = tr.challenge_indices(cfg.queries[num_rounds - 1], tree_p.height);
             let (sorted_idx, sib_bytes, n_sib) = tree_p.open_octopus(&raw_idx);
             unique_queries_per_round.push(sorted_idx.len());
             siblings_per_round.push(n_sib);
             let coset_sz = 1usize << *k_p;
-            let queried_leaves = eval_queried_cosets_fp4(coeffs_p, &sorted_idx, *dom_p, *k_p);
+            let queried_leaves = eval_queried_cosets_fp5(coeffs_p, &sorted_idx, *dom_p, *k_p);
             let before_l = w_out.buf.len();
             let mut all_leaf_elems = Vec::with_capacity(sorted_idx.len() * coset_sz);
             for slice in &queried_leaves {
                 all_leaf_elems.extend_from_slice(slice);
             }
-            w_out.push_fp4(&all_leaf_elems);
+            w_out.push_fp5(&all_leaf_elems);
             leaf_bytes_total += w_out.buf.len() - before_l;
             let before_m = w_out.buf.len();
             w_out.push_u32(sib_bytes.len() as u32);
@@ -774,9 +774,9 @@ pub fn whir_prove_chained(
     }
 
     // Wipe folded witness polynomial buffers before returning!
-    zeroize_fp4(&mut cur_coeffs);
-    if let PrevCodeword::ExtFp4(mut c_prev, _, _, _) = prev_cw {
-        zeroize_fp4(&mut c_prev);
+    zeroize_fp5(&mut cur_coeffs);
+    if let PrevCodeword::ExtFp5(mut c_prev, _, _, _) = prev_cw {
+        zeroize_fp5(&mut c_prev);
     }
 
     let prove_ms = t_prove.elapsed().as_secs_f64() * 1000.0;
@@ -807,8 +807,8 @@ pub fn whir_verify(
     cfg: &WhirConfig,
     journal: &[u8],
     root0: &[u8; 32],
-    z: &[Fp4],
-    claimed_v: Fp4,
+    z: &[Fp5],
+    claimed_v: Fp5,
     proof_bytes: &[u8],
 ) -> Result<usize, &'static str> {
     let mut tr = Transcript::new(b"bip32-pq-zkp:whir-pcs:v2");
@@ -821,9 +821,9 @@ pub fn whir_verify_chained(
     cfg: &WhirConfig,
     tr: &mut Transcript,
     root0: &[u8; 32],
-    z: &[Fp4],
-    claimed_v: Fp4,
-    extra_sparse: Option<(&[(usize, Fp4)], Fp4)>,
+    z: &[Fp5],
+    claimed_v: Fp5,
+    extra_sparse: Option<(&[(usize, Fp5)], Fp5)>,
     proof_bytes: &[u8],
 ) -> Result<usize, &'static str> {
     let num_rounds = cfg.fold_ks.len();
@@ -831,34 +831,34 @@ pub fn whir_verify_chained(
     absorb_whir_config(tr, cfg);
     tr.absorb_bytes(0x02, &root0[0..cfg.digest_bytes]);
     for &zi in z {
-        tr.absorb_fp4(0x03, zi);
+        tr.absorb_fp5(0x03, zi);
     }
-    tr.absorb_fp4(0x04, claimed_v);
+    tr.absorb_fp5(0x04, claimed_v);
 
     let mut cur_sum = claimed_v;
     let mut cur_vars = cfg.num_vars;
-    let mut all_alphas: Vec<Fp4> = Vec::with_capacity(cfg.num_vars as usize);
+    let mut all_alphas: Vec<Fp5> = Vec::with_capacity(cfg.num_vars as usize);
     let mut verifier_hashes = 0usize;
 
     // Record every linear constraint added to W so verifier evaluates W_final in O(m) without 2^m blowup!
     enum ConstraintKind {
-        FullPoint(Vec<Fp4>),
-        UnivariatePow(Fp4),
-        SparseTerms(Vec<(usize, Fp4)>),
+        FullPoint(Vec<Fp5>),
+        UnivariatePow(Fp5),
+        SparseTerms(Vec<(usize, Fp5)>),
     }
     struct RecordedConstraint {
         start_var: usize,
-        coeff: Fp4,
+        coeff: Fp5,
         kind: ConstraintKind,
     }
     let mut constraints: Vec<RecordedConstraint> = vec![RecordedConstraint {
         start_var: 0,
-        coeff: Fp4::ONE,
+        coeff: Fp5::ONE,
         kind: ConstraintKind::FullPoint(z.to_vec()),
     }];
     if let Some((terms, extra_val)) = extra_sparse {
-        tr.absorb_fp4(0x06, extra_val);
-        let gamma_extra = tr.challenge_fp4();
+        tr.absorb_fp5(0x06, extra_val);
+        let gamma_extra = tr.challenge_fp5();
         constraints.push(RecordedConstraint {
             start_var: 0,
             coeff: gamma_extra,
@@ -870,19 +870,19 @@ pub fn whir_verify_chained(
     // Helper: verify k sumcheck rounds
     let verify_sc = |rd: &mut ProofReader,
                      tr: &mut Transcript,
-                     cur_sum: &mut Fp4,
-                     all_alphas: &mut Vec<Fp4>,
+                     cur_sum: &mut Fp5,
+                     all_alphas: &mut Vec<Fp5>,
                      k: u32|
-     -> Result<Vec<Fp4>, &'static str> {
-        let flat = rd.read_fp4((k as usize) * 2)?;
+     -> Result<Vec<Fp5>, &'static str> {
+        let flat = rd.read_fp5((k as usize) * 2)?;
         let mut alphas = Vec::with_capacity(k as usize);
         for pair in flat.chunks_exact(2) {
             let g0 = pair[0];
             let g2 = pair[1];
             let g1 = *cur_sum - g0;
-            tr.absorb_fp4(0x10, g0);
-            tr.absorb_fp4(0x11, g2);
-            let alpha = tr.challenge_fp4();
+            tr.absorb_fp5(0x10, g0);
+            tr.absorb_fp5(0x11, g2);
+            let alpha = tr.challenge_fp5();
             *cur_sum = eval_deg2_from_012(g0, g1, g2, alpha);
             alphas.push(alpha);
             all_alphas.push(alpha);
@@ -907,11 +907,11 @@ pub fn whir_verify_chained(
 
         let mut ood_pts = Vec::with_capacity(cfg.ood_samples);
         for _ in 0..cfg.ood_samples {
-            ood_pts.push(challenge_ood_fp4(tr));
+            ood_pts.push(challenge_ood_fp5(tr));
         }
-        let ood_vals = rd.read_fp4(cfg.ood_samples)?;
+        let ood_vals = rd.read_fp5(cfg.ood_samples)?;
         for &v in &ood_vals {
-            tr.absorb_fp4(0x21, v);
+            tr.absorb_fp5(0x21, v);
         }
 
         let pow_nonce = rd.read_u64()?;
@@ -938,22 +938,22 @@ pub fn whir_verify_chained(
                 pack_fp_slice(slice, &mut packed);
                 leaf_hashes.push(hash_leaf_hw(0x01, &packed));
                 verifier_hashes += (packed.len() + 64) / 64;
-                let as_fp4: Vec<Fp4> = slice.iter().map(|&x| Fp4::from_fp(x)).collect();
-                let (folded_val, y_pt) = fold_bitrev_coset(&as_fp4, idx, prev_dom_log2, &prev_alphas);
-                shift_pts.push(Fp4::from_fp(y_pt));
+                let as_fp5: Vec<Fp5> = slice.iter().map(|&x| Fp5::from_fp(x)).collect();
+                let (folded_val, y_pt) = fold_bitrev_coset(&as_fp5, idx, prev_dom_log2, &prev_alphas);
+                shift_pts.push(Fp5::from_fp(y_pt));
                 shift_vals.push(folded_val);
             }
         } else {
-            let flat_leaves = rd.read_fp4(n_uniq * coset_sz)?;
-            let mut packed = Vec::with_capacity((coset_sz * 4 * 31 + 7) / 8);
+            let flat_leaves = rd.read_fp5(n_uniq * coset_sz)?;
+            let mut packed = Vec::with_capacity((coset_sz * 5 * 31 + 7) / 8);
             for (i, &idx) in sorted_idx.iter().enumerate() {
                 let slice = &flat_leaves[i * coset_sz..(i + 1) * coset_sz];
                 packed.clear();
-                pack_fp4_slice(slice, &mut packed);
+                pack_fp5_slice(slice, &mut packed);
                 leaf_hashes.push(hash_leaf_hw(0x02, &packed));
                 verifier_hashes += (packed.len() + 64) / 64;
                 let (folded_val, y_pt) = fold_bitrev_coset(slice, idx, prev_dom_log2, &prev_alphas);
-                shift_pts.push(Fp4::from_fp(y_pt));
+                shift_pts.push(Fp5::from_fp(y_pt));
                 shift_vals.push(folded_val);
             }
         }
@@ -971,7 +971,7 @@ pub fn whir_verify_chained(
 
         // Record batched constraints + update running sumcheck target
         let start_var = all_alphas.len();
-        let gamma = tr.challenge_fp4();
+        let gamma = tr.challenge_fp5();
         let mut g_pow = gamma;
         for (&pt, &val) in ood_pts.iter().zip(ood_vals.iter()) {
             constraints.push(RecordedConstraint {
@@ -1002,9 +1002,9 @@ pub fn whir_verify_chained(
 
     // Read final small polynomial in the clear
     let final_len = 1usize << cur_vars;
-    let final_coeffs = rd.read_fp4(final_len)?;
+    let final_coeffs = rd.read_fp5(final_len)?;
     for &c in &final_coeffs {
-        tr.absorb_fp4(0x30, c);
+        tr.absorb_fp5(0x30, c);
     }
 
     // Final PoW + STIR check against last Merkle tree `prev_root`!
@@ -1029,24 +1029,24 @@ pub fn whir_verify_chained(
             pack_fp_slice(slice, &mut packed);
             leaf_hashes.push(hash_leaf_hw(0x01, &packed));
             verifier_hashes += (packed.len() + 64) / 64;
-            let as_fp4: Vec<Fp4> = slice.iter().map(|&x| Fp4::from_fp(x)).collect();
-            let (folded_val, y_pt) = fold_bitrev_coset(&as_fp4, idx, prev_dom_log2, &prev_alphas);
-            let expected_val = eval_univariate_fp4(&final_coeffs, Fp4::from_fp(y_pt));
+            let as_fp5: Vec<Fp5> = slice.iter().map(|&x| Fp5::from_fp(x)).collect();
+            let (folded_val, y_pt) = fold_bitrev_coset(&as_fp5, idx, prev_dom_log2, &prev_alphas);
+            let expected_val = eval_univariate_fp5(&final_coeffs, Fp5::from_fp(y_pt));
             if folded_val != expected_val {
                 return Err("whir: final STIR evaluation mismatch");
             }
         }
     } else {
-        let flat_leaves = rd.read_fp4(n_uniq * coset_sz)?;
-        let mut packed = Vec::with_capacity((coset_sz * 4 * 31 + 7) / 8);
+        let flat_leaves = rd.read_fp5(n_uniq * coset_sz)?;
+        let mut packed = Vec::with_capacity((coset_sz * 5 * 31 + 7) / 8);
         for (i, &idx) in sorted_idx.iter().enumerate() {
             let slice = &flat_leaves[i * coset_sz..(i + 1) * coset_sz];
             packed.clear();
-            pack_fp4_slice(slice, &mut packed);
+            pack_fp5_slice(slice, &mut packed);
             leaf_hashes.push(hash_leaf_hw(0x02, &packed));
             verifier_hashes += (packed.len() + 64) / 64;
             let (folded_val, y_pt) = fold_bitrev_coset(slice, idx, prev_dom_log2, &prev_alphas);
-            let expected_val = eval_univariate_fp4(&final_coeffs, Fp4::from_fp(y_pt));
+            let expected_val = eval_univariate_fp5(&final_coeffs, Fp5::from_fp(y_pt));
             if folded_val != expected_val {
                 return Err("whir: final STIR evaluation mismatch");
             }
@@ -1071,16 +1071,16 @@ pub fn whir_verify_chained(
     let folded_vars = all_alphas.len();
     assert_eq!(folded_vars + (cur_vars as usize), cfg.num_vars as usize);
 
-    let mut expected_sum = Fp4::ZERO;
+    let mut expected_sum = Fp5::ZERO;
     for con in &constraints {
         match &con.kind {
             ConstraintKind::FullPoint(pt) => {
                 let mut prefix = con.coeff;
                 for i in con.start_var..folded_vars {
                     let a = all_alphas[i];
-                    prefix *= (Fp4::ONE - a) + a * pt[i];
+                    prefix *= (Fp5::ONE - a) + a * pt[i];
                 }
-                let tail_eval = eval_multilinear_fp4(&final_coeffs, &pt[folded_vars..]);
+                let tail_eval = eval_multilinear_fp5(&final_coeffs, &pt[folded_vars..]);
                 expected_sum += prefix * tail_eval;
             }
             ConstraintKind::UnivariatePow(y) => {
@@ -1088,26 +1088,26 @@ pub fn whir_verify_chained(
                 let mut y_pow = *y;
                 for i in con.start_var..folded_vars {
                     let a = all_alphas[i];
-                    prefix *= (Fp4::ONE - a) + a * y_pow;
+                    prefix *= (Fp5::ONE - a) + a * y_pow;
                     y_pow = y_pow.sq();
                 }
                 // Remaining `cur_vars` powers `[y_pow, y_pow^2, ...]` -> identical to `eval_univariate(final_coeffs, y_pow)`!
-                let tail_eval = eval_univariate_fp4(&final_coeffs, y_pow);
+                let tail_eval = eval_univariate_fp5(&final_coeffs, y_pow);
                 expected_sum += prefix * tail_eval;
             }
             ConstraintKind::SparseTerms(terms) => {
                 let lo_mask = (1usize << folded_vars) - 1;
-                let mut acc = Fp4::ZERO;
+                let mut acc = Fp5::ZERO;
                 for &(idx, c) in terms {
                     let lo = idx & lo_mask;
                     let hi = idx >> folded_vars;
-                    let mut eq_lo = Fp4::ONE;
+                    let mut eq_lo = Fp5::ONE;
                     for b in 0..folded_vars {
                         let a = all_alphas[b];
                         if ((lo >> b) & 1) == 1 {
                             eq_lo *= a;
                         } else {
-                            eq_lo *= Fp4::ONE - a;
+                            eq_lo *= Fp5::ONE - a;
                         }
                     }
                     acc += c * eq_lo * final_coeffs[hi];
@@ -1137,10 +1137,10 @@ pub fn run_real_whir_configs(
 ) -> Vec<WhirBenchResult> {
     assert_eq!(witness_fp.len(), 1usize << 15);
 
-    // Build deterministic verifier challenge point z ∈ F_{p^4}^15 from journal
+    // Build deterministic verifier challenge point z ∈ F_{p^5}^15 from journal
     let mut z_tr = Transcript::new(b"bip32-pq-zkp:eval-point:v1");
     z_tr.absorb_bytes(0x00, journal_72);
-    let z: Vec<Fp4> = (0..15).map(|_| z_tr.challenge_fp4()).collect();
+    let z: Vec<Fp5> = (0..15).map(|_| z_tr.challenge_fp5()).collect();
     let claimed_v = eval_multilinear_fp(witness_fp, &z);
 
     let mut results = Vec::with_capacity(configs.len());
@@ -1161,7 +1161,7 @@ pub fn run_real_whir_configs(
         // On first config, run 6 adversarial forgery/tamper tests!
         if idx == 0 {
             assert!(
-                whir_verify(cfg, journal_72, &root0, &z, claimed_v + Fp4::ONE, &proof).is_err(),
+                whir_verify(cfg, journal_72, &root0, &z, claimed_v + Fp5::ONE, &proof).is_err(),
                 "must reject wrong evaluation v!"
             );
             let mut bad_j = *journal_72;

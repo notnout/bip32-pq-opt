@@ -2,9 +2,9 @@
 //! with Asymmetric Per-Round PoW Grinding & Automatic Lean 4 + Real-Prover Config Export!
 //!
 //! Directly models the EXACT binary serialization of `whir_pcs.rs`:
-//! - Tight 31-bit / 124-bit KoalaBear field packing
+//! - Tight 31-bit / 155-bit KoalaBear `Fp`/`Fp5` field packing
 //! - Degree-2 compressed sumcheck `(g(0), g(2))`
-//! - Final small polynomial in the clear (`2^m_final` Fp4 elems, `m_final ∈ 4..=7`)
+//! - Final small polynomial in the clear (`2^m_final` Fp5 elems, `m_final ∈ 4..=8`)
 //! - 1-to-4 WHIR rounds with `k ∈ 2..=7`, `inv_rate ∈ 2^2..2^12`, asymmetric per-round PoW!
 
 use crate::whir_pcs::WhirConfig;
@@ -153,8 +153,8 @@ fn packed_fp_bytes(count: usize) -> usize {
 }
 
 #[inline]
-fn packed_fp4_bytes(count: usize) -> usize {
-    (count * 4 * 31 + 7) / 8
+fn packed_fp5_bytes(count: usize) -> usize {
+    (count * 5 * 31 + 7) / 8
 }
 
 /// Evaluate one exact WHIR wire schedule matching `whir_pcs.rs` byte-for-byte!
@@ -217,16 +217,16 @@ fn evaluate_exact_wire(
         let leaf_bytes = if r == 0 {
             packed_fp_bytes((queries as usize) * coset_sz)
         } else {
-            packed_fp4_bytes((queries as usize) * coset_sz)
+            packed_fp5_bytes((queries as usize) * coset_sz)
         };
         let oct_worst = octopus_worst_case(merkle_height, queries);
         let oct_exp = octopus_expected(merkle_height, queries);
 
-        // Sumcheck bytes for this round: k pairs (g0, g2) = 2*k Fp4 elems
-        meta_bytes += packed_fp4_bytes((k as usize) * 2);
+        // Sumcheck bytes for this round: k pairs (g0, g2) = 2*k Fp5 elems
+        meta_bytes += packed_fp5_bytes((k as usize) * 2);
         // Root + OOD for intermediate rounds r >= 1
         if r >= 1 {
-            meta_bytes += digest_bytes + packed_fp4_bytes(ood_samples);
+            meta_bytes += digest_bytes + packed_fp5_bytes(ood_samples);
         }
         // PoW nonce (8B) + sibling len prefix (4B)
         meta_bytes += 12;
@@ -238,13 +238,13 @@ fn evaluate_exact_wire(
         let single_leaf_bytes = if r == 0 {
             packed_fp_bytes(coset_sz)
         } else {
-            packed_fp4_bytes(coset_sz)
+            packed_fp5_bytes(coset_sz)
         };
         let num_leaves = (1u64 << merkle_height) as f64;
         prover_hash_ops += num_leaves * (1.0 + ((single_leaf_bytes + 64) / 64) as f64);
         pow_hash_ops += 2.0f64.powi(pow_bits[r] as i32);
         let dom_sz = (1u64 << domain_log2) as f64;
-        ntt_ops += dom_sz * (domain_log2 as f64) * if r == 0 { 1.0 } else { 4.0 };
+        ntt_ops += dom_sz * (domain_log2 as f64) * if r == 0 { 1.0 } else { 5.0 };
 
         rounds.push(WhirRound {
             domain_log2,
@@ -262,9 +262,9 @@ fn evaluate_exact_wire(
     // Compact 3.125% subcube HVZK-WHIR multi-round joint-rank capacity guard (`log_w >= 18`, 1,024 subcubes):
     //   1. `fold_ks[0] ∈ 4..=8` so each 16-Fp subcube stays inside one Round-0 fold block -> 1,024 blind `f_1` coords.
     //   2. `queries[0] + 4 <= 16384 / 2^{k_0}` so Layer-1 exact Fp kernel Gaussian elimination has >= 4 surplus cols/block.
-    //   3. Total Layer-2 `f_1`-and-later revealed Fp4 rows (including `K_0/16 * q_0` quarter-folded Round-0 rows,
+    //   3. Total Layer-2 `f_1`-and-later revealed Fp5 rows (including `K_0/16 * q_0` quarter-folded Round-0 rows,
     //      upper Round-0 sumcheck rounds `2*(k_0 - 4)`, and `SC3` `poly_w(r_w)`) `<= 960` (`>= 64` below `1,024`).
-    //   4. Final-round revealed Fp4 rows `<= 7/8 * min(n_last, 1024)` so `f_last` stays strictly surjective.
+    //   4. Final-round revealed Fp5 rows `<= 7/8 * min(n_last, 1024)` so `f_last` stays strictly surjective.
     if num_vars >= 18 {
         if fold_ks[0] < 4 || fold_ks[0] > 8 {
             return None;
@@ -296,7 +296,7 @@ fn evaluate_exact_wire(
         }
     }
 
-    let final_poly_bytes = packed_fp4_bytes(1usize << final_vars);
+    let final_poly_bytes = packed_fp5_bytes(1usize << final_vars);
     let sha_ops_per_ms = hw_sha256_mhps * 1_000.0;
     let est_prover_ms =
         (pow_hash_ops / sha_ops_per_ms)

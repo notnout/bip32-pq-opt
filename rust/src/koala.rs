@@ -1,7 +1,7 @@
 //! KoalaBear prime field `F_p` (`p = 2^31 - 2^24 + 1 = 0x7f000001`),
-//! irreducible quartic extension `F_{p^4} = F_p[X] / (X^4 - 3)`,
+//! irreducible quintic extension `F_{p^5} = F_p[X] / (X^5 + X^2 - 1)` (~154.9-bit field!),
 //! parallel 18-core radix-2 Cooley-Tukey NTT, bit-reversed coset folding,
-//! and tight 31-bit / 124-bit field serialization!
+//! and tight 31-bit / 155-bit field serialization!
 
 use std::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use std::thread;
@@ -10,7 +10,7 @@ use std::thread;
 pub const KOALA_P: u32 = 0x7f00_0001;
 /// Primitive `2^24`-th root of unity in KoalaBear (`3^127 mod p`).
 pub const KOALA_W24: u32 = 0x6ac4_9f88;
-/// Quartic extension non-residue `W = 3` (`X^4 - 3` is irreducible over `F_p`).
+/// Multiplicative coset generator `g = 3` (primitive root mod `KOALA_P`, coset order `127`).
 pub const KOALA_W: u32 = 3;
 
 /// Base field element in canonical representation `0 <= val < KOALA_P`.
@@ -59,13 +59,6 @@ impl Fp {
         }
         w
     }
-
-    #[inline]
-    pub fn mul_w(self) -> Self {
-        // Multiply by W = 3 in F_p without division
-        let d = self + self;
-        d + self
-    }
 }
 
 impl Add for Fp {
@@ -105,18 +98,23 @@ const KOALA_BARRETT_MU: u64 = ((1u128 << 64) / (KOALA_P as u128)) as u64;
 pub const KOALA_R_MOD_P: u32 = 0x01ff_fffe;
 pub const KOALA_MONT_MU: u32 = 0x7eff_ffff;
 
+/// Exact division-free Barrett reduction for ANY `x: u64` (`0 <= x < 2^64`).
+/// Satisfies `0 <= x - q * p < 2 * p`, so one conditional subtraction gives exact `x mod KOALA_P`.
+#[inline]
+fn barrett_reduce_u64(x: u64) -> Fp {
+    let q = (((x as u128) * (KOALA_BARRETT_MU as u128)) >> 64) as u64;
+    let mut r = (x - q * (KOALA_P as u64)) as u32;
+    if r >= KOALA_P {
+        r -= KOALA_P;
+    }
+    Fp(r)
+}
+
 impl Mul for Fp {
     type Output = Self;
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        // Exact division-free Barrett reduction: `prod < p^2 < 2^62`, `0 <= prod - q*p < 2*p`!
-        let prod = (self.0 as u64) * (rhs.0 as u64);
-        let q = (((prod as u128) * (KOALA_BARRETT_MU as u128)) >> 64) as u64;
-        let mut r = (prod - q * (KOALA_P as u64)) as u32;
-        if r >= KOALA_P {
-            r -= KOALA_P;
-        }
-        Fp(r)
+        barrett_reduce_u64((self.0 as u64) * (rhs.0 as u64))
     }
 }
 impl MulAssign for Fp {
@@ -125,25 +123,50 @@ impl MulAssign for Fp {
 }
 
 // ============================================================================
-// Quartic Extension Field `F_{p^4} = F_p[X] / (X^4 - 3)` (~124-bit field!)
+// Quintic Extension Field `F_{p^5} = F_p[X] / (X^5 + X^2 - 1)` (~154.94-bit field!)
 // ============================================================================
+// Irreducibility of `f(X) = X^5 + X^2 - 1` over KoalaBear is formally machine-checked in
+// `Bip32PqLean/KoalaBear.lean` via Rabin's criterion + explicit Bezout certificates!
+// Reduction `X^5 == 1 - X^2` uses ZERO scalar multiplications (only 9 adds/subs)!
+
+/// Precomputed Frobenius endomorphism rows `FROB1[i - 1] = (X^i)^p mod (X^5 + X^2 - 1)` for `i = 1..=4`.
+const FROB1: [[u32; 5]; 4] = [
+    [1576402667, 1173144480, 1567662457, 1206866823, 2428146],
+    [1680345488, 1381986, 615237464, 1380104858, 295431824],
+    [441230756, 323126830, 704986542, 1445620072, 503505220],
+    [1364444097, 1144738982, 2008416047, 143367062, 1027410849],
+];
+
+/// Precomputed squared Frobenius rows `FROB2[i - 1] = (X^i)^(p^2) mod (X^5 + X^2 - 1)` for `i = 1..=4`.
+const FROB2: [[u32; 5]; 4] = [
+    [361322221, 1970254932, 446925412, 2022674657, 1632465862],
+    [38642385, 43998532, 505661721, 64403975, 183375883],
+    [606751683, 704817071, 1858809488, 1011252806, 1228083580],
+    [29971245, 1609062143, 1047268670, 49952075, 774243406],
+];
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Fp4(pub [Fp; 4]);
+pub struct Fp5(pub [Fp; 5]);
 
-impl Fp4 {
-    pub const ZERO: Fp4 = Fp4([Fp::ZERO; 4]);
-    pub const ONE: Fp4 = Fp4([Fp::ONE, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
+impl Fp5 {
+    pub const ZERO: Fp5 = Fp5([Fp::ZERO; 5]);
+    pub const ONE: Fp5 = Fp5([Fp::ONE, Fp::ZERO, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
 
     #[inline]
     pub const fn from_fp(x: Fp) -> Self {
-        Fp4([x, Fp::ZERO, Fp::ZERO, Fp::ZERO])
+        Fp5([x, Fp::ZERO, Fp::ZERO, Fp::ZERO, Fp::ZERO])
     }
 
     #[inline]
     pub fn scale_fp(self, s: Fp) -> Self {
-        Fp4([self.0[0] * s, self.0[1] * s, self.0[2] * s, self.0[3] * s])
+        Fp5([
+            self.0[0] * s,
+            self.0[1] * s,
+            self.0[2] * s,
+            self.0[3] * s,
+            self.0[4] * s,
+        ])
     }
 
     #[inline]
@@ -151,95 +174,158 @@ impl Fp4 {
         self * self
     }
 
-    /// Exact tower-norm inverse in `F_p[X]/(X^4 - 3)` using only 1 base-field inversion!
-    /// Write `a = (a0 + a2 u) + X*(a1 + a3 u)` where `u = X^2, u^2 = 3`.
+    /// Apply precomputed Frobenius linear map `a -> a^(p^k)` (`FROB1` for `k=1`, `FROB2` for `k=2`).
+    #[inline]
+    fn apply_frob(self, mat: &[[u32; 5]; 4]) -> Self {
+        let a1 = self.0[1].0 as u64;
+        let a2 = self.0[2].0 as u64;
+        let a3 = self.0[3].0 as u64;
+        let a4 = self.0[4].0 as u64;
+        // 4 products < 4 * (p-1)^2 < u64::MAX -> single Barrett reduction per output coordinate!
+        let c0 = self.0[0]
+            + barrett_reduce_u64(
+                a1 * (mat[0][0] as u64)
+                    + a2 * (mat[1][0] as u64)
+                    + a3 * (mat[2][0] as u64)
+                    + a4 * (mat[3][0] as u64),
+            );
+        let c1 = barrett_reduce_u64(
+            a1 * (mat[0][1] as u64)
+                + a2 * (mat[1][1] as u64)
+                + a3 * (mat[2][1] as u64)
+                + a4 * (mat[3][1] as u64),
+        );
+        let c2 = barrett_reduce_u64(
+            a1 * (mat[0][2] as u64)
+                + a2 * (mat[1][2] as u64)
+                + a3 * (mat[2][2] as u64)
+                + a4 * (mat[3][2] as u64),
+        );
+        let c3 = barrett_reduce_u64(
+            a1 * (mat[0][3] as u64)
+                + a2 * (mat[1][3] as u64)
+                + a3 * (mat[2][3] as u64)
+                + a4 * (mat[3][3] as u64),
+        );
+        let c4 = barrett_reduce_u64(
+            a1 * (mat[0][4] as u64)
+                + a2 * (mat[1][4] as u64)
+                + a3 * (mat[2][4] as u64)
+                + a4 * (mat[3][4] as u64),
+        );
+        Fp5([c0, c1, c2, c3, c4])
+    }
+
+    /// Exact Frobenius-norm inversion in `F_p[X]/(X^5 + X^2 - 1)`:
+    /// `conj = a^(p + p^2 + p^3 + p^4)`, `norm = a * conj ∈ F_p`, `a^{-1} = conj * norm^{-1}`!
+    /// Uses ONLY 2 `Fp5` muls + 3 Frobenius linear maps + 1 base-field `Fp::inv`!
     pub fn inv(self) -> Self {
-        let [a0, a1, a2, a3] = self.0;
-        // A = (a0, a2), B = (a1, a3) in F_{p^2} = F_p[u]/(u^2 - 3)
-        // A^2 = (a0^2 + 3 a2^2, 2 a0 a2)
-        let a_sq0 = a0 * a0 + (a2 * a2).mul_w();
-        let a_sq1 = (a0 * a2) + (a0 * a2);
-        // B^2 = (a1^2 + 3 a3^2, 2 a1 a3)
-        let b_sq0 = a1 * a1 + (a3 * a3).mul_w();
-        let b_sq1 = (a1 * a3) + (a1 * a3);
-        // B^2 * u = (3 * b_sq1, b_sq0)
-        // D = A^2 - B^2 * u = (d0, d1)
-        let d0 = a_sq0 - b_sq1.mul_w();
-        let d1 = a_sq1 - b_sq0;
-        // Inv(D) in F_{p^2}: norm = d0^2 - 3 d1^2
-        let norm_inv = (d0 * d0 - (d1 * d1).mul_w()).inv();
-        let id0 = d0 * norm_inv;
-        let id1 = (-d1) * norm_inv;
-        // Result = (A - B X) * Inv(D)
-        // Even part = A * Inv(D) = (a0*id0 + 3*a2*id1, a0*id1 + a2*id0)
-        let r0 = a0 * id0 + (a2 * id1).mul_w();
-        let r2 = a0 * id1 + a2 * id0;
-        // Odd part = -B * Inv(D)
-        let r1 = -(a1 * id0 + (a3 * id1).mul_w());
-        let r3 = -(a1 * id1 + a3 * id0);
-        Fp4([r0, r1, r2, r3])
+        debug_assert!(self != Fp5::ZERO);
+        let a1 = self.apply_frob(&FROB1);
+        let a2 = self.apply_frob(&FROB2);
+        let a12 = a1 * a2; // a^(p + p^2)
+        let a34 = a12.apply_frob(&FROB2); // a^(p^3 + p^4)
+        let conj = a12 * a34; // a^(p + p^2 + p^3 + p^4)
+        // Constant term `c0 = d0 + d5 - d8` of `self * conj` equals the exact norm in `F_p`!
+        let d0 = self.0[0] * conj.0[0];
+        let d5 = barrett_reduce_u64(
+            (self.0[1].0 as u64) * (conj.0[4].0 as u64)
+                + (self.0[2].0 as u64) * (conj.0[3].0 as u64)
+                + (self.0[3].0 as u64) * (conj.0[2].0 as u64)
+                + (self.0[4].0 as u64) * (conj.0[1].0 as u64),
+        );
+        let d8 = self.0[4] * conj.0[4];
+        let norm = d0 + d5 - d8;
+        let res = conj.scale_fp(norm.inv());
+        debug_assert_eq!(self * res, Fp5::ONE);
+        res
     }
 }
 
-impl Add for Fp4 {
+impl Add for Fp5 {
     type Output = Self;
     #[inline]
     fn add(self, rhs: Self) -> Self {
-        Fp4([
+        Fp5([
             self.0[0] + rhs.0[0],
             self.0[1] + rhs.0[1],
             self.0[2] + rhs.0[2],
             self.0[3] + rhs.0[3],
+            self.0[4] + rhs.0[4],
         ])
     }
 }
-impl AddAssign for Fp4 {
+impl AddAssign for Fp5 {
     #[inline]
     fn add_assign(&mut self, rhs: Self) { *self = *self + rhs; }
 }
-impl Sub for Fp4 {
+impl Sub for Fp5 {
     type Output = Self;
     #[inline]
     fn sub(self, rhs: Self) -> Self {
-        Fp4([
+        Fp5([
             self.0[0] - rhs.0[0],
             self.0[1] - rhs.0[1],
             self.0[2] - rhs.0[2],
             self.0[3] - rhs.0[3],
+            self.0[4] - rhs.0[4],
         ])
     }
 }
-impl SubAssign for Fp4 {
+impl SubAssign for Fp5 {
     #[inline]
     fn sub_assign(&mut self, rhs: Self) { *self = *self - rhs; }
 }
-impl Neg for Fp4 {
+impl Neg for Fp5 {
     type Output = Self;
     #[inline]
     fn neg(self) -> Self {
-        Fp4([-self.0[0], -self.0[1], -self.0[2], -self.0[3]])
+        Fp5([-self.0[0], -self.0[1], -self.0[2], -self.0[3], -self.0[4]])
     }
 }
-impl Mul for Fp4 {
+impl Mul for Fp5 {
     type Output = Self;
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        let [a0, a1, a2, a3] = self.0;
-        let [b0, b1, b2, b3] = rhs.0;
-        let c0 = a0 * b0 + (a1 * b3 + a2 * b2 + a3 * b1).mul_w();
-        let c1 = a0 * b1 + a1 * b0 + (a2 * b3 + a3 * b2).mul_w();
-        let c2 = a0 * b2 + a1 * b1 + a2 * b0 + (a3 * b3).mul_w();
-        let c3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0;
-        Fp4([c0, c1, c2, c3])
+        let a0 = self.0[0].0 as u64;
+        let a1 = self.0[1].0 as u64;
+        let a2 = self.0[2].0 as u64;
+        let a3 = self.0[3].0 as u64;
+        let a4 = self.0[4].0 as u64;
+        let b0 = rhs.0[0].0 as u64;
+        let b1 = rhs.0[1].0 as u64;
+        let b2 = rhs.0[2].0 as u64;
+        let b3 = rhs.0[3].0 as u64;
+        let b4 = rhs.0[4].0 as u64;
+
+        // Every sum of <= 4 products is `< 4 * (p-1)^2 < u64::MAX` -> ONLY 10 Barrett reductions!
+        let d0 = barrett_reduce_u64(a0 * b0);
+        let d1 = barrett_reduce_u64(a0 * b1 + a1 * b0);
+        let d2 = barrett_reduce_u64(a0 * b2 + a1 * b1 + a2 * b0);
+        let d3 = barrett_reduce_u64(a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0);
+        let d4_lo = barrett_reduce_u64(a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1);
+        let d4 = barrett_reduce_u64((d4_lo.0 as u64) + a4 * b0);
+        let d5 = barrett_reduce_u64(a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1);
+        let d6 = barrett_reduce_u64(a2 * b4 + a3 * b3 + a4 * b2);
+        let d7 = barrett_reduce_u64(a3 * b4 + a4 * b3);
+        let d8 = barrett_reduce_u64(a4 * b4);
+
+        // Reduce mod `X^5 + X^2 - 1` (`X^5 = 1 - X^2`, `X^6 = X - X^3`, `X^7 = X^2 - X^4`, `X^8 = -1 + X^2 + X^3`):
+        let c0 = d0 + d5 - d8;
+        let c1 = d1 + d6;
+        let c2 = d2 - d5 + d7 + d8;
+        let c3 = d3 - d6 + d8;
+        let c4 = d4 - d7;
+        Fp5([c0, c1, c2, c3, c4])
     }
 }
-impl MulAssign for Fp4 {
+impl MulAssign for Fp5 {
     #[inline]
     fn mul_assign(&mut self, rhs: Self) { *self = *self * rhs; }
 }
 
 // ============================================================================
-// Tight 31-bit Bit-Packing for KoalaBear `Fp` and `Fp4` (saves 3.125% proof bytes!)
+// Tight 31-bit Bit-Packing for KoalaBear `Fp` and `Fp5` (saves 3.125% proof bytes!)
 // ============================================================================
 
 pub fn pack_fp_slice(elems: &[Fp], out: &mut Vec<u8>) {
@@ -289,19 +375,19 @@ pub fn unpack_fp_slice(data: &[u8], count: usize) -> Option<(Vec<Fp>, usize)> {
     Some((out, need_bytes))
 }
 
-pub fn pack_fp4_slice(elems: &[Fp4], out: &mut Vec<u8>) {
-    let mut flat = Vec::with_capacity(elems.len() * 4);
+pub fn pack_fp5_slice(elems: &[Fp5], out: &mut Vec<u8>) {
+    let mut flat = Vec::with_capacity(elems.len() * 5);
     for e in elems {
         flat.extend_from_slice(&e.0);
     }
     pack_fp_slice(&flat, out);
 }
 
-pub fn unpack_fp4_slice(data: &[u8], count: usize) -> Option<(Vec<Fp4>, usize)> {
-    let (flat, consumed) = unpack_fp_slice(data, count * 4)?;
+pub fn unpack_fp5_slice(data: &[u8], count: usize) -> Option<(Vec<Fp5>, usize)> {
+    let (flat, consumed) = unpack_fp_slice(data, count * 5)?;
     let mut out = Vec::with_capacity(count);
-    for ch in flat.chunks_exact(4) {
-        out.push(Fp4([ch[0], ch[1], ch[2], ch[3]]));
+    for ch in flat.chunks_exact(5) {
+        out.push(Fp5([ch[0], ch[1], ch[2], ch[3], ch[4]]));
     }
     Some((out, consumed))
 }
@@ -469,9 +555,9 @@ fn butterfly_fp_slice(lo: &mut [Fp], hi: &mut [Fp], tw_mont: &[u32], base_j: usi
     }
 }
 
-/// Butterfly loop over `(lo, hi)` of `Fp4` elements: each `Fp4` IS a single 4-lane NEON `uint32x4_t`!
+/// Butterfly loop over `(lo, hi)` of `Fp5` elements: lanes `0..4` via 4-wide NEON SIMD + lane `4` scalar!
 #[inline]
-fn butterfly_fp4_slice(lo: &mut [Fp4], hi: &mut [Fp4], tw_mont: &[u32], base_j: usize, step: usize) {
+fn butterfly_fp5_slice(lo: &mut [Fp5], hi: &mut [Fp5], tw_mont: &[u32], base_j: usize, step: usize) {
     let len = lo.len();
     #[cfg(target_arch = "aarch64")]
     {
@@ -482,12 +568,18 @@ fn butterfly_fp4_slice(lo: &mut [Fp4], hi: &mut [Fp4], tw_mont: &[u32], base_j: 
             let lp = lo.as_mut_ptr() as *mut u32;
             let hp = hi.as_mut_ptr() as *mut u32;
             for j in 0..len {
-                let u = vld1q_u32(lp.add(j * 4));
-                let v = vld1q_u32(hp.add(j * 4));
-                let tw = vdupq_n_u32(*tw_mont.get_unchecked((base_j + j) * step));
-                vst1q_u32(lp.add(j * 4), neon_add_mod(u, v, vp));
+                let off = j * 5;
+                let tw_s = *tw_mont.get_unchecked((base_j + j) * step);
+                let u = vld1q_u32(lp.add(off));
+                let v = vld1q_u32(hp.add(off));
+                let tw = vdupq_n_u32(tw_s);
+                vst1q_u32(lp.add(off), neon_add_mod(u, v, vp));
                 let d = neon_sub_mod(u, v, vp);
-                vst1q_u32(hp.add(j * 4), neon_mont_mul(d, tw, vp, vmu));
+                vst1q_u32(hp.add(off), neon_mont_mul(d, tw, vp, vmu));
+                let u4 = Fp(*lp.add(off + 4));
+                let v4 = Fp(*hp.add(off + 4));
+                *lp.add(off + 4) = (u4 + v4).0;
+                *hp.add(off + 4) = scalar_mont_mul(u4 - v4, tw_s).0;
             }
         }
         return;
@@ -499,11 +591,12 @@ fn butterfly_fp4_slice(lo: &mut [Fp4], hi: &mut [Fp4], tw_mont: &[u32], base_j: 
         let tw = tw_mont[(base_j + j) * step];
         lo[j] = u + v;
         let d = u - v;
-        hi[j] = Fp4([
+        hi[j] = Fp5([
             scalar_mont_mul(d.0[0], tw),
             scalar_mont_mul(d.0[1], tw),
             scalar_mont_mul(d.0[2], tw),
             scalar_mont_mul(d.0[3], tw),
+            scalar_mont_mul(d.0[4], tw),
         ]);
     }
 }
@@ -645,8 +738,8 @@ pub fn ntt_dif_fp_coset_into(coeffs: &[Fp], coset_c: usize, buf: &mut [Fp], tw_m
     ntt_dif_fp_bitrev_with_twiddles(buf, tw_mont);
 }
 
-/// Cache-local recursive/iterative DIF NTT over `Fp4` (4-wide NEON SIMD: 1 `Fp4` = 1 `uint32x4_t`!).
-fn ntt_dif_fp4_local(blk: &mut [Fp4], tw_mont: &[u32], step: usize) {
+/// Cache-local recursive/iterative DIF NTT over `Fp5` (4-wide NEON SIMD + lane 4 scalar!).
+fn ntt_dif_fp5_local(blk: &mut [Fp5], tw_mont: &[u32], step: usize) {
     let len = blk.len();
     if len <= 1024 {
         let mut half = len / 2;
@@ -655,7 +748,7 @@ fn ntt_dif_fp4_local(blk: &mut [Fp4], tw_mont: &[u32], step: usize) {
             let sub_len = half * 2;
             for sub in blk.chunks_exact_mut(sub_len) {
                 let (lo, hi) = sub.split_at_mut(half);
-                butterfly_fp4_slice(lo, hi, tw_mont, 0, cur_step);
+                butterfly_fp5_slice(lo, hi, tw_mont, 0, cur_step);
             }
             half >>= 1;
             cur_step <<= 1;
@@ -664,12 +757,12 @@ fn ntt_dif_fp4_local(blk: &mut [Fp4], tw_mont: &[u32], step: usize) {
     }
     let half = len / 2;
     let (lo, hi) = blk.split_at_mut(half);
-    butterfly_fp4_slice(lo, hi, tw_mont, 0, step);
-    ntt_dif_fp4_local(lo, tw_mont, step << 1);
-    ntt_dif_fp4_local(hi, tw_mont, step << 1);
+    butterfly_fp5_slice(lo, hi, tw_mont, 0, step);
+    ntt_dif_fp5_local(lo, tw_mont, step << 1);
+    ntt_dif_fp5_local(hi, tw_mont, step << 1);
 }
 
-pub fn ntt_dif_fp4_bitrev_with_twiddles(buf: &mut [Fp4], tw_mont: &[u32]) {
+pub fn ntt_dif_fp5_bitrev_with_twiddles(buf: &mut [Fp5], tw_mont: &[u32]) {
     let n = buf.len();
     assert!(n.is_power_of_two());
     let log_n = n.trailing_zeros();
@@ -679,7 +772,7 @@ pub fn ntt_dif_fp4_bitrev_with_twiddles(buf: &mut [Fp4], tw_mont: &[u32]) {
 
     let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
     if n < 16384 {
-        ntt_dif_fp4_local(buf, tw_mont, 1);
+        ntt_dif_fp5_local(buf, tw_mont, 1);
         return;
     }
 
@@ -695,7 +788,7 @@ pub fn ntt_dif_fp4_bitrev_with_twiddles(buf: &mut [Fp4], tw_mont: &[u32]) {
                 for chunk in buf.chunks_mut(elems_per_thread) {
                     s.spawn(move || {
                         for blk in chunk.chunks_exact_mut(block_len) {
-                            ntt_dif_fp4_local(blk, tw_mont, step);
+                            ntt_dif_fp5_local(blk, tw_mont, step);
                         }
                     });
                 }
@@ -713,7 +806,7 @@ pub fn ntt_dif_fp4_bitrev_with_twiddles(buf: &mut [Fp4], tw_mont: &[u32]) {
                 {
                     let base_j = t_idx * chunk_sz;
                     s.spawn(move || {
-                        butterfly_fp4_slice(lc, hc, tw_mont, base_j, step);
+                        butterfly_fp5_slice(lc, hc, tw_mont, base_j, step);
                     });
                 }
             });
@@ -723,8 +816,8 @@ pub fn ntt_dif_fp4_bitrev_with_twiddles(buf: &mut [Fp4], tw_mont: &[u32]) {
     }
 }
 
-/// Parallel DIF Radix-2 NTT over `Fp4`: outputs `evals_br[idx] = f(w^(bit_reverse(idx, log_n)))`!
-pub fn ntt_dif_fp4_bitrev(buf: &mut [Fp4]) {
+/// Parallel DIF Radix-2 NTT over `Fp5`: outputs `evals_br[idx] = f(w^(bit_reverse(idx, log_n)))`!
+pub fn ntt_dif_fp5_bitrev(buf: &mut [Fp5]) {
     let n = buf.len();
     assert!(n.is_power_of_two());
     let log_n = n.trailing_zeros();
@@ -732,11 +825,11 @@ pub fn ntt_dif_fp4_bitrev(buf: &mut [Fp4]) {
         return;
     }
     let tw_mont = build_twiddles_mont(log_n);
-    ntt_dif_fp4_bitrev_with_twiddles(buf, &tw_mont);
+    ntt_dif_fp5_bitrev_with_twiddles(buf, &tw_mont);
 }
 
-/// Fill `buf` (`len = 2^sub_log2`) with bit-reversed `Fp4` evaluations of `coeffs` on coset `3^coset_c * H_{sub_log2}`!
-pub fn ntt_dif_fp4_coset_into(coeffs: &[Fp4], coset_c: usize, buf: &mut [Fp4], tw_mont: &[u32]) {
+/// Fill `buf` (`len = 2^sub_log2`) with bit-reversed `Fp5` evaluations of `coeffs` on coset `3^coset_c * H_{sub_log2}`!
+pub fn ntt_dif_fp5_coset_into(coeffs: &[Fp5], coset_c: usize, buf: &mut [Fp5], tw_mont: &[u32]) {
     let sub_len = buf.len();
     assert!(coeffs.len() <= sub_len);
     let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
@@ -768,14 +861,14 @@ pub fn ntt_dif_fp4_coset_into(coeffs: &[Fp4], coset_c: usize, buf: &mut [Fp4], t
             let chunk = (rem.len() + n_threads - 1) / n_threads;
             thread::scope(|s| {
                 for ch in rem.chunks_mut(chunk) {
-                    s.spawn(move || ch.fill(Fp4::ZERO));
+                    s.spawn(move || ch.fill(Fp5::ZERO));
                 }
             });
         } else {
-            rem.fill(Fp4::ZERO);
+            rem.fill(Fp5::ZERO);
         }
     }
-    ntt_dif_fp4_bitrev_with_twiddles(buf, tw_mont);
+    ntt_dif_fp5_bitrev_with_twiddles(buf, tw_mont);
 }
 
 /// Evaluate ONLY a single bit-reversed coset `leaf_idx` (size `2^fold_k`) of `coeffs` over `Fp`
@@ -848,14 +941,14 @@ pub fn eval_bitrev_coset_fp(
     b
 }
 
-/// Evaluate ONLY a single bit-reversed coset `leaf_idx` (size `2^fold_k`) of `coeffs` over `Fp4`
+/// Evaluate ONLY a single bit-reversed coset `leaf_idx` (size `2^fold_k`) of `coeffs` over `Fp5`
 /// in `O(coeffs.len())` time (zero `1 GB` full-codeword RAM allocation!).
-pub fn eval_bitrev_coset_fp4(
-    coeffs: &[Fp4],
+pub fn eval_bitrev_coset_fp5(
+    coeffs: &[Fp5],
     leaf_idx: usize,
     domain_log2: u32,
     fold_k: u32,
-) -> Vec<Fp4> {
+) -> Vec<Fp5> {
     let coset_sz = 1usize << fold_k;
     assert!(coeffs.len() % coset_sz == 0);
     let (sub_log2, local_leaf, shift) = if domain_log2 <= 24 {
@@ -871,7 +964,7 @@ pub fn eval_bitrev_coset_fp4(
     let x0 = shift * w_dom.pow(e0);
     let y = x0.pow(coset_sz as u64);
 
-    let mut b = vec![Fp4::ZERO; coset_sz];
+    let mut b = vec![Fp5::ZERO; coset_sz];
     for chunk in coeffs.chunks_exact(coset_sz).rev() {
         for r in 0..coset_sz {
             b[r] = b[r].scale_fp(y) + chunk[r];
@@ -882,7 +975,7 @@ pub fn eval_bitrev_coset_fp4(
         b[r] = b[r].scale_fp(xp);
         xp *= x0;
     }
-    ntt_dif_fp4_bitrev(&mut b);
+    ntt_dif_fp5_bitrev(&mut b);
     b
 }
 
@@ -892,11 +985,11 @@ pub fn eval_bitrev_coset_fp4(
 /// and folding challenges `alphas[0..k]` using sumcheck convention `c' = (1 - a)*c_even + a*c_odd`,
 /// returns `(folded_eval, y_point)` where `y_point = x_0^(2^k)` and `folded_eval = f^{(k)}(y_point)`.
 pub fn fold_bitrev_coset(
-    coset_evals: &[Fp4],
+    coset_evals: &[Fp5],
     coset_idx: usize,
     domain_log2: u32,
-    alphas: &[Fp4],
-) -> (Fp4, Fp) {
+    alphas: &[Fp5],
+) -> (Fp5, Fp) {
     let k = alphas.len();
     assert_eq!(coset_evals.len(), 1usize << k);
     let (sub_log2, local_leaf, shift) = if domain_log2 <= 24 {
@@ -921,7 +1014,7 @@ pub fn fold_bitrev_coset(
 
     // At each folding step `t`, adjacent pairs `(2*j, 2*j+1)` satisfy `xs[2*j+1] = -xs[2*j]`!
     for &alpha in alphas {
-        let one_minus_a = Fp4::ONE - alpha;
+        let one_minus_a = Fp5::ONE - alpha;
         let half = vals.len() / 2;
         let mut next_vals = Vec::with_capacity(half);
         let mut next_xs = Vec::with_capacity(half);

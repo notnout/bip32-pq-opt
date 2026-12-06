@@ -3,11 +3,12 @@
 Standalone Zero-Dependency Independent Wire & Cryptographic Verifier for `bip32-pq-opt`
 (Pure Python 3 stdlib — NO external packages, NO Rust FFI!).
 
-Independently verifies from `claim.json` + `proof.bin`:
+Independently verifies from `claim.json` + `proof.bin` over KoalaBear `F_p` and
+quintic extension `F_{p^5} = F_p[X] / (X^5 + X^2 - 1)` (~154.9-bit field, > 136-bit SZ soundness):
   1. Strict RFC-8259 `claim.json` parsing (rejects duplicate keys, type mismatches, journal
      inconsistency, and WHIR security-profile/query/PoW/domain downgrades via the exact
      Lean 4 `min_queries_exact` + multi-round union-bound inequality).
-  2. Byte-exact `proof.bin` parsing (canonical 31-bit/124-bit KoalaBear bit-unpacking,
+  2. Byte-exact `proof.bin` parsing (canonical 31-bit/155-bit KoalaBear bit-unpacking,
      rejecting non-canonical `>= p` elements, non-zero padding bits, truncation, and trailing bytes).
   3. Complete chained SHA-256 Fiat–Shamir transcript replay across claim journal, public inputs,
      WHIR configuration, Spartan SC1, 8-layer LogUp-GKR, SC3, and WHIR opening.
@@ -16,7 +17,7 @@ Independently verifies from `claim.json` + `proof.bin`:
      and non-zero denominator check `Q_top[i] != 0`.
   6. Sumcheck 3 wire/transcript replay (`s_r3`, `r_w`, `v_w`, `v_r3`).
   7. Complete WHIR polynomial commitment opening proof:
-     - OOD domain disjointness (`z in F_{p^4} \\ F_p`),
+     - OOD domain disjointness (`z in F_{p^5} \\ F_p`),
      - Per-round SHA-256 PoW grinding checks,
      - `MERKLE_NODE_IV` domain-separated Octopus merged Merkle path reconstruction,
      - Bit-reversed multi-coset folding (`2^27` coset domain `3^c * H_{24}` and smaller domains),
@@ -40,8 +41,10 @@ import sys
 import time
 from typing import Any, List, Optional, Sequence, Tuple
 
+Fp5 = Tuple[int, int, int, int, int]
+
 # ============================================================================
-# Constants & KoalaBear Field F_p / F_{p^4} = F_p[X] / (X^4 - 3)
+# Constants & KoalaBear Field F_p / F_{p^5} = F_p[X] / (X^5 + X^2 - 1)
 # ============================================================================
 
 KOALA_P = 0x7F00_0001  # 2^31 - 2^24 + 1 = 2,130,706,433
@@ -49,8 +52,22 @@ KOALA_W = 3
 KOALA_W24 = 0x6AC4_9F88  # primitive 2^24-th root of unity (3^127 mod p)
 INV_TWO = (KOALA_P + 1) // 2
 
-FP4_ZERO = (0, 0, 0, 0)
-FP4_ONE = (1, 0, 0, 0)
+FP5_ZERO: Fp5 = (0, 0, 0, 0, 0)
+FP5_ONE: Fp5 = (1, 0, 0, 0, 0)
+
+# Lean-verified Frobenius matrices FROB1[i-1] = (X^i)^p, FROB2[i-1] = (X^i)^(p^2) mod (X^5 + X^2 - 1)
+FROB1 = (
+    (1576402667, 1173144480, 1567662457, 1206866823, 2428146),
+    (1680345488, 1381986, 615237464, 1380104858, 295431824),
+    (441230756, 323126830, 704986542, 1445620072, 503505220),
+    (1364444097, 1144738982, 2008416047, 143367062, 1027410849),
+)
+FROB2 = (
+    (361322221, 1970254932, 446925412, 2022674657, 1632465862),
+    (38642385, 43998532, 505661721, 64403975, 183375883),
+    (606751683, 704817071, 1858809488, 1011252806, 1228083580),
+    (29971245, 1609062143, 1047268670, 49952075, 774243406),
+)
 
 SC1_DEG = 2
 LOGUP_UP_K = 4
@@ -164,7 +181,7 @@ def hash_node(left: bytes, right: bytes, digest_bytes: int) -> bytes:
 
 
 # ============================================================================
-# KoalaBear Field Arithmetic & Canonical 31-bit Bit-Packing
+# KoalaBear Field Arithmetic & Canonical 31-bit Bit-Packing (`Fp` / `Fp5`)
 # ============================================================================
 
 def fp_inv(a: int) -> int:
@@ -179,61 +196,79 @@ def two_adic_root(log_n: int) -> int:
     return pow(KOALA_W24, 1 << (24 - log_n), KOALA_P)
 
 
-def fp4_from_fp(x: int) -> Tuple[int, int, int, int]:
-    return (x % KOALA_P, 0, 0, 0)
+def fp5_from_fp(x: int) -> Fp5:
+    return (x % KOALA_P, 0, 0, 0, 0)
 
 
-def fp4_add(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+def fp5_add(a: Fp5, b: Fp5) -> Fp5:
     p = KOALA_P
-    return ((a[0] + b[0]) % p, (a[1] + b[1]) % p, (a[2] + b[2]) % p, (a[3] + b[3]) % p)
+    return ((a[0] + b[0]) % p, (a[1] + b[1]) % p, (a[2] + b[2]) % p, (a[3] + b[3]) % p, (a[4] + b[4]) % p)
 
 
-def fp4_sub(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+def fp5_sub(a: Fp5, b: Fp5) -> Fp5:
     p = KOALA_P
-    return ((a[0] - b[0]) % p, (a[1] - b[1]) % p, (a[2] - b[2]) % p, (a[3] - b[3]) % p)
+    return ((a[0] - b[0]) % p, (a[1] - b[1]) % p, (a[2] - b[2]) % p, (a[3] - b[3]) % p, (a[4] - b[4]) % p)
 
 
-def fp4_neg(a: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+def fp5_neg(a: Fp5) -> Fp5:
     p = KOALA_P
-    return ((-a[0]) % p, (-a[1]) % p, (-a[2]) % p, (-a[3]) % p)
+    return ((-a[0]) % p, (-a[1]) % p, (-a[2]) % p, (-a[3]) % p, (-a[4]) % p)
 
 
-def fp4_scale_fp(a: Tuple[int, int, int, int], s: int) -> Tuple[int, int, int, int]:
+def fp5_scale_fp(a: Fp5, s: int) -> Fp5:
     p = KOALA_P
-    return ((a[0] * s) % p, (a[1] * s) % p, (a[2] * s) % p, (a[3] * s) % p)
+    return ((a[0] * s) % p, (a[1] * s) % p, (a[2] * s) % p, (a[3] * s) % p, (a[4] * s) % p)
 
 
-def fp4_mul(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+def fp5_mul(a: Fp5, b: Fp5) -> Fp5:
     p = KOALA_P
-    a0, a1, a2, a3 = a
-    b0, b1, b2, b3 = b
-    c0 = (a0 * b0 + 3 * (a1 * b3 + a2 * b2 + a3 * b1)) % p
-    c1 = (a0 * b1 + a1 * b0 + 3 * (a2 * b3 + a3 * b2)) % p
-    c2 = (a0 * b2 + a1 * b1 + a2 * b0 + 3 * (a3 * b3)) % p
-    c3 = (a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0) % p
-    return (c0, c1, c2, c3)
+    a0, a1, a2, a3, a4 = a
+    b0, b1, b2, b3, b4 = b
+    d0 = (a0 * b0) % p
+    d1 = (a0 * b1 + a1 * b0) % p
+    d2 = (a0 * b2 + a1 * b1 + a2 * b0) % p
+    d3 = (a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0) % p
+    d4 = (a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0) % p
+    d5 = (a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1) % p
+    d6 = (a2 * b4 + a3 * b3 + a4 * b2) % p
+    d7 = (a3 * b4 + a4 * b3) % p
+    d8 = (a4 * b4) % p
+    return (
+        (d0 + d5 - d8) % p,
+        (d1 + d6) % p,
+        (d2 - d5 + d7 + d8) % p,
+        (d3 - d6 + d8) % p,
+        (d4 - d7) % p,
+    )
 
 
-def fp4_inv(a: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
-    if a == FP4_ZERO:
-        raise VerifyError("field division by zero in Fp4")
+def fp5_apply_frob(a: Fp5, mat: Tuple[Fp5, Fp5, Fp5, Fp5]) -> Fp5:
     p = KOALA_P
-    a0, a1, a2, a3 = a
-    a_sq0 = (a0 * a0 + 3 * a2 * a2) % p
-    a_sq1 = (2 * a0 * a2) % p
-    b_sq0 = (a1 * a1 + 3 * a3 * a3) % p
-    b_sq1 = (2 * a1 * a3) % p
-    d0 = (a_sq0 - 3 * b_sq1) % p
-    d1 = (a_sq1 - b_sq0) % p
-    norm = (d0 * d0 - 3 * d1 * d1) % p
-    norm_inv = fp_inv(norm)
-    id0 = (d0 * norm_inv) % p
-    id1 = ((-d1) * norm_inv) % p
-    r0 = (a0 * id0 + 3 * a2 * id1) % p
-    r2 = (a0 * id1 + a2 * id0) % p
-    r1 = (-(a1 * id0 + 3 * a3 * id1)) % p
-    r3 = (-(a1 * id1 + a3 * id0)) % p
-    return (r0, r1, r2, r3)
+    a0, a1, a2, a3, a4 = a
+    r0, r1, r2, r3 = mat
+    return (
+        (a0 + a1 * r0[0] + a2 * r1[0] + a3 * r2[0] + a4 * r3[0]) % p,
+        (a1 * r0[1] + a2 * r1[1] + a3 * r2[1] + a4 * r3[1]) % p,
+        (a1 * r0[2] + a2 * r1[2] + a3 * r2[2] + a4 * r3[2]) % p,
+        (a1 * r0[3] + a2 * r1[3] + a3 * r2[3] + a4 * r3[3]) % p,
+        (a1 * r0[4] + a2 * r1[4] + a3 * r2[4] + a4 * r3[4]) % p,
+    )
+
+
+def fp5_inv(a: Fp5) -> Fp5:
+    if a == FP5_ZERO:
+        raise VerifyError("field division by zero in Fp5")
+    p = KOALA_P
+    a1 = fp5_apply_frob(a, FROB1)
+    a2 = fp5_apply_frob(a, FROB2)
+    a12 = fp5_mul(a1, a2)
+    a34 = fp5_apply_frob(a12, FROB2)
+    conj = fp5_mul(a12, a34)
+    d0 = (a[0] * conj[0]) % p
+    d5 = (a[1] * conj[4] + a[2] * conj[3] + a[3] * conj[2] + a[4] * conj[1]) % p
+    d8 = (a[4] * conj[4]) % p
+    norm = (d0 + d5 - d8) % p
+    return fp5_scale_fp(conj, fp_inv(norm))
 
 
 def pack_fp_slice(elems: Sequence[int]) -> bytes:
@@ -252,7 +287,7 @@ def pack_fp_slice(elems: Sequence[int]) -> bytes:
     return bytes(out)
 
 
-def pack_fp4_slice(elems: Sequence[Tuple[int, int, int, int]]) -> bytes:
+def pack_fp5_slice(elems: Sequence[Fp5]) -> bytes:
     flat: List[int] = []
     for e in elems:
         flat.extend(e)
@@ -284,9 +319,12 @@ def unpack_fp_slice(buf: bytes, offset: int, count: int) -> Tuple[List[int], int
     return out, offset + need_bytes
 
 
-def unpack_fp4_slice(buf: bytes, offset: int, count: int) -> Tuple[List[Tuple[int, int, int, int]], int]:
-    flat, next_off = unpack_fp_slice(buf, offset, count * 4)
-    out = [(flat[4 * i], flat[4 * i + 1], flat[4 * i + 2], flat[4 * i + 3]) for i in range(count)]
+def unpack_fp5_slice(buf: bytes, offset: int, count: int) -> Tuple[List[Fp5], int]:
+    flat, next_off = unpack_fp_slice(buf, offset, count * 5)
+    out = [
+        (flat[5 * i], flat[5 * i + 1], flat[5 * i + 2], flat[5 * i + 3], flat[5 * i + 4])
+        for i in range(count)
+    ]
     return out, next_off
 
 
@@ -308,8 +346,8 @@ class Transcript:
         self.state = h.digest()
         self.counter = 0
 
-    def absorb_fp4(self, tag: int, x: Tuple[int, int, int, int]) -> None:
-        self.absorb_bytes(tag, struct.pack("<4I", x[0], x[1], x[2], x[3]))
+    def absorb_fp5(self, tag: int, x: Fp5) -> None:
+        self.absorb_bytes(tag, struct.pack("<5I", x[0], x[1], x[2], x[3], x[4]))
 
     def squeeze_bytes32(self) -> bytes:
         out = hashlib.sha256(self.state + struct.pack("<Q", self.counter)).digest()
@@ -324,19 +362,25 @@ class Transcript:
                 if v < KOALA_P:
                     return v
 
-    def challenge_fp4(self) -> Tuple[int, int, int, int]:
-        return (self.challenge_fp(), self.challenge_fp(), self.challenge_fp(), self.challenge_fp())
+    def challenge_fp5(self) -> Fp5:
+        return (
+            self.challenge_fp(),
+            self.challenge_fp(),
+            self.challenge_fp(),
+            self.challenge_fp(),
+            self.challenge_fp(),
+        )
 
-    def challenge_fp4_nonzero(self) -> Tuple[int, int, int, int]:
+    def challenge_fp5_nonzero(self) -> Fp5:
         while True:
-            v = self.challenge_fp4()
-            if v != FP4_ZERO:
+            v = self.challenge_fp5()
+            if v != FP5_ZERO:
                 return v
 
-    def challenge_ood_fp4(self) -> Tuple[int, int, int, int]:
+    def challenge_ood_fp5(self) -> Fp5:
         while True:
-            v = self.challenge_fp4()
-            if v[1] != 0 or v[2] != 0 or v[3] != 0:
+            v = self.challenge_fp5()
+            if v[1] != 0 or v[2] != 0 or v[3] != 0 or v[4] != 0:
                 return v
 
     def challenge_indices(self, count: int, bits: int) -> List[int]:
@@ -367,99 +411,93 @@ class Transcript:
 # Polynomial / Sumcheck / Coset Folding / Octopus Merkle Helpers
 # ============================================================================
 
-def eval_deg2_012(g0: Tuple[int, int, int, int], g1: Tuple[int, int, int, int],
-                  g2: Tuple[int, int, int, int], alpha: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
-    a1 = fp4_sub(alpha, FP4_ONE)
-    a2 = fp4_sub(alpha, (2, 0, 0, 0))
-    l0 = fp4_scale_fp(fp4_mul(a1, a2), INV_TWO)
-    l1 = fp4_neg(fp4_mul(alpha, a2))
-    l2 = fp4_scale_fp(fp4_mul(alpha, a1), INV_TWO)
-    return fp4_add(fp4_add(fp4_mul(g0, l0), fp4_mul(g1, l1)), fp4_mul(g2, l2))
+def eval_deg2_012(g0: Fp5, g1: Fp5, g2: Fp5, alpha: Fp5) -> Fp5:
+    a1 = fp5_sub(alpha, FP5_ONE)
+    a2 = fp5_sub(alpha, (2, 0, 0, 0, 0))
+    l0 = fp5_scale_fp(fp5_mul(a1, a2), INV_TWO)
+    l1 = fp5_neg(fp5_mul(alpha, a2))
+    l2 = fp5_scale_fp(fp5_mul(alpha, a1), INV_TWO)
+    return fp5_add(fp5_add(fp5_mul(g0, l0), fp5_mul(g1, l1)), fp5_mul(g2, l2))
 
 
-def eval_deg_n(g: Sequence[Tuple[int, int, int, int]], alpha: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+def eval_deg_n(g: Sequence[Fp5], alpha: Fp5) -> Fp5:
     n = len(g)
-    diff = [fp4_sub(alpha, fp4_from_fp(i)) for i in range(n)]
-    pref = [FP4_ONE] * n
+    diff = [fp5_sub(alpha, fp5_from_fp(i)) for i in range(n)]
+    pref = [FP5_ONE] * n
     for i in range(1, n):
-        pref[i] = fp4_mul(pref[i - 1], diff[i - 1])
-    suff = [FP4_ONE] * n
+        pref[i] = fp5_mul(pref[i - 1], diff[i - 1])
+    suff = [FP5_ONE] * n
     for i in range(n - 2, -1, -1):
-        suff[i] = fp4_mul(suff[i + 1], diff[i + 1])
+        suff[i] = fp5_mul(suff[i + 1], diff[i + 1])
     fact = [1] * n
     for i in range(1, n):
         fact[i] = (fact[i - 1] * i) % KOALA_P
-    acc = FP4_ZERO
+    acc = FP5_ZERO
     for i in range(n):
         denom = (fact[i] * fact[n - 1 - i]) % KOALA_P
         if ((n - 1 - i) & 1) == 1:
             denom = (-denom) % KOALA_P
         w_i = fp_inv(denom)
-        acc = fp4_add(acc, fp4_mul(g[i], fp4_scale_fp(fp4_mul(pref[i], suff[i]), w_i)))
+        acc = fp5_add(acc, fp5_mul(g[i], fp5_scale_fp(fp5_mul(pref[i], suff[i]), w_i)))
     return acc
 
 
-def eval_frac_gate(p: Sequence[Tuple[int, int, int, int]],
-                   q: Sequence[Tuple[int, int, int, int]]) -> Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]:
+def eval_frac_gate(p: Sequence[Fp5], q: Sequence[Fp5]) -> Tuple[Fp5, Fp5]:
     k = len(p)
-    pref = [FP4_ONE] * k
+    pref = [FP5_ONE] * k
     for i in range(1, k):
-        pref[i] = fp4_mul(pref[i - 1], q[i - 1])
-    prod_q = fp4_mul(pref[k - 1], q[k - 1])
-    suff = FP4_ONE
-    sum_p = FP4_ZERO
+        pref[i] = fp5_mul(pref[i - 1], q[i - 1])
+    prod_q = fp5_mul(pref[k - 1], q[k - 1])
+    suff = FP5_ONE
+    sum_p = FP5_ZERO
     for i in range(k - 1, -1, -1):
-        sum_p = fp4_add(sum_p, fp4_mul(p[i], fp4_mul(pref[i], suff)))
-        suff = fp4_mul(suff, q[i])
+        sum_p = fp5_add(sum_p, fp5_mul(p[i], fp5_mul(pref[i], suff)))
+        suff = fp5_mul(suff, q[i])
     return sum_p, prod_q
 
 
-def build_eq_table(r: Sequence[Tuple[int, int, int, int]]) -> List[Tuple[int, int, int, int]]:
-    eq = [FP4_ONE]
+def build_eq_table(r: Sequence[Fp5]) -> List[Fp5]:
+    eq = [FP5_ONE]
     for ri in r:
-        omr = fp4_sub(FP4_ONE, ri)
-        nxt: List[Tuple[int, int, int, int]] = []
+        omr = fp5_sub(FP5_ONE, ri)
+        nxt: List[Fp5] = []
         for v in eq:
-            nxt.append(fp4_mul(v, omr))
+            nxt.append(fp5_mul(v, omr))
         for v in eq:
-            nxt.append(fp4_mul(v, ri))
+            nxt.append(fp5_mul(v, ri))
         eq = nxt
     return eq
 
 
-def build_pow_eq_table(z: Sequence[Tuple[int, int, int, int]]) -> List[Tuple[int, int, int, int]]:
-    w = [FP4_ONE]
+def build_pow_eq_table(z: Sequence[Fp5]) -> List[Fp5]:
+    w = [FP5_ONE]
     for zi in z:
-        w.extend([fp4_mul(v, zi) for v in w])
+        w.extend([fp5_mul(v, zi) for v in w])
     return w
 
 
-def eval_multilinear_fp4(coeffs: Sequence[Tuple[int, int, int, int]],
-                         z: Sequence[Tuple[int, int, int, int]]) -> Tuple[int, int, int, int]:
+def eval_multilinear_fp5(coeffs: Sequence[Fp5], z: Sequence[Fp5]) -> Fp5:
     w = build_pow_eq_table(z)
-    acc = FP4_ZERO
+    acc = FP5_ZERO
     for c, wi in zip(coeffs, w):
-        acc = fp4_add(acc, fp4_mul(c, wi))
+        acc = fp5_add(acc, fp5_mul(c, wi))
     return acc
 
 
-def eval_univariate_fp4(coeffs: Sequence[Tuple[int, int, int, int]],
-                        y: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
-    acc = FP4_ZERO
+def eval_univariate_fp5(coeffs: Sequence[Fp5], y: Fp5) -> Fp5:
+    acc = FP5_ZERO
     for c in reversed(coeffs):
-        acc = fp4_add(fp4_mul(acc, y), c)
+        acc = fp5_add(fp5_mul(acc, y), c)
     return acc
 
 
-def mle_point_to_whir_pow_point(
-    r: Sequence[Tuple[int, int, int, int]],
-) -> Tuple[Tuple[int, int, int, int], List[Tuple[int, int, int, int]]]:
-    scale = FP4_ONE
-    u: List[Tuple[int, int, int, int]] = []
+def mle_point_to_whir_pow_point(r: Sequence[Fp5]) -> Tuple[Fp5, List[Fp5]]:
+    scale = FP5_ONE
+    u: List[Fp5] = []
     for ri in r:
-        omr = fp4_sub(FP4_ONE, ri)
-        scale = fp4_mul(scale, omr)
-        u.append(fp4_mul(ri, fp4_inv(omr)))
+        omr = fp5_sub(FP5_ONE, ri)
+        scale = fp5_mul(scale, omr)
+        u.append(fp5_mul(ri, fp5_inv(omr)))
     return scale, u
 
 
@@ -472,11 +510,11 @@ def bit_reverse(x: int, bits: int) -> int:
 
 
 def fold_bitrev_coset(
-    coset_evals: Sequence[Tuple[int, int, int, int]],
+    coset_evals: Sequence[Fp5],
     coset_idx: int,
     domain_log2: int,
-    alphas: Sequence[Tuple[int, int, int, int]],
-) -> Tuple[Tuple[int, int, int, int], int]:
+    alphas: Sequence[Fp5],
+) -> Tuple[Fp5, int]:
     k = len(alphas)
     if len(coset_evals) != (1 << k):
         raise VerifyError("coset size mismatch")
@@ -497,9 +535,9 @@ def fold_bitrev_coset(
     vals = list(coset_evals)
 
     for alpha in alphas:
-        om_a = fp4_sub(FP4_ONE, alpha)
+        om_a = fp5_sub(FP5_ONE, alpha)
         half = len(vals) // 2
-        nxt_vals: List[Tuple[int, int, int, int]] = []
+        nxt_vals: List[Fp5] = []
         nxt_xs: List[int] = []
         for j in range(half):
             f_pos = vals[2 * j]
@@ -507,9 +545,9 @@ def fold_bitrev_coset(
             x = xs[2 * j]
             if xs[2 * j + 1] != (-x) % KOALA_P:
                 raise VerifyError("bit-reversed coset pair invariant violated")
-            f_even = fp4_scale_fp(fp4_add(f_pos, f_neg), INV_TWO)
-            f_odd = fp4_scale_fp(fp4_sub(f_pos, f_neg), (INV_TWO * fp_inv(x)) % KOALA_P)
-            nxt_vals.append(fp4_add(fp4_mul(om_a, f_even), fp4_mul(alpha, f_odd)))
+            f_even = fp5_scale_fp(fp5_add(f_pos, f_neg), INV_TWO)
+            f_odd = fp5_scale_fp(fp5_sub(f_pos, f_neg), (INV_TWO * fp_inv(x)) % KOALA_P)
+            nxt_vals.append(fp5_add(fp5_mul(om_a, f_even), fp5_mul(alpha, f_odd)))
             nxt_xs.append((x * x) % KOALA_P)
         vals = nxt_vals
         xs = nxt_xs
@@ -595,35 +633,36 @@ def slot_to_poly_idx_19(slot: int) -> int:
 
 def cfs_mask_sc3_linear_terms_19(
     sc3_mask_start: int,
-    r_w: Sequence[Tuple[int, int, int, int]],
-    lam_sum: Tuple[int, int, int, int],
-    lam_eval: Tuple[int, int, int, int],
-) -> List[Tuple[int, Tuple[int, int, int, int]]]:
+    r_w: Sequence[Fp5],
+    lam_sum: Fp5,
+    lam_eval: Fp5,
+) -> List[Tuple[int, Fp5]]:
     m = len(r_w)
     deg = 2
-    basis = (
-        (1, 0, 0, 0),
-        (0, 1, 0, 0),
-        (0, 0, 1, 0),
-        (0, 0, 0, 1),
+    basis: Tuple[Fp5, ...] = (
+        (1, 0, 0, 0, 0),
+        (0, 1, 0, 0, 0),
+        (0, 0, 1, 0, 0),
+        (0, 0, 0, 1, 0),
+        (0, 0, 0, 0, 1),
     )
-    out: List[Tuple[int, Tuple[int, int, int, int]]] = []
+    out: List[Tuple[int, Fp5]] = []
 
-    def push_fp4(slot_base: int, w: Tuple[int, int, int, int]) -> None:
-        for b in range(4):
-            out.append((slot_to_poly_idx_19(slot_base + b), fp4_mul(w, basis[b])))
+    def push_fp5(slot_base: int, w: Fp5) -> None:
+        for b in range(5):
+            out.append((slot_to_poly_idx_19(slot_base + b), fp5_mul(w, basis[b])))
 
     pow_m = pow(2, m, KOALA_P)
     pow_m1 = pow(2, m - 1, KOALA_P)
-    push_fp4(sc3_mask_start, fp4_add(fp4_scale_fp(lam_sum, pow_m), lam_eval))
-    slot = sc3_mask_start + 4
-    sum_part = fp4_scale_fp(lam_sum, pow_m1)
+    push_fp5(sc3_mask_start, fp5_add(fp5_scale_fp(lam_sum, pow_m), lam_eval))
+    slot = sc3_mask_start + 5
+    sum_part = fp5_scale_fp(lam_sum, pow_m1)
     for i in range(m):
         rp = r_w[i]
         for _ in range(deg):
-            push_fp4(slot, fp4_add(sum_part, fp4_mul(lam_eval, rp)))
-            slot += 4
-            rp = fp4_mul(rp, r_w[i])
+            push_fp5(slot, fp5_add(sum_part, fp5_mul(lam_eval, rp)))
+            slot += 5
+            rp = fp5_mul(rp, r_w[i])
     return out
 
 
@@ -853,8 +892,8 @@ class ByteReader:
         self.pos = nxt
         return vals
 
-    def read_fp4(self, count: int) -> List[Tuple[int, int, int, int]]:
-        vals, nxt = unpack_fp4_slice(self.buf, self.pos, count)
+    def read_fp5(self, count: int) -> List[Fp5]:
+        vals, nxt = unpack_fp5_slice(self.buf, self.pos, count)
         self.pos = nxt
         return vals
 
@@ -881,10 +920,10 @@ def verify_whir_chained(
     cfg: dict,
     tr: Transcript,
     root0: bytes,
-    z: Sequence[Tuple[int, int, int, int]],
-    claimed_v: Tuple[int, int, int, int],
-    extra_terms: Sequence[Tuple[int, Tuple[int, int, int, int]]],
-    extra_val: Tuple[int, int, int, int],
+    z: Sequence[Fp5],
+    claimed_v: Fp5,
+    extra_terms: Sequence[Tuple[int, Fp5]],
+    extra_val: Fp5,
     whir_bytes: bytes,
 ) -> int:
     num_rounds = len(cfg["fold_ks"])
@@ -894,32 +933,32 @@ def verify_whir_chained(
     absorb_whir_config(tr, cfg)
     tr.absorb_bytes(0x02, root0[:digest_bytes])
     for zi in z:
-        tr.absorb_fp4(0x03, zi)
-    tr.absorb_fp4(0x04, claimed_v)
+        tr.absorb_fp5(0x03, zi)
+    tr.absorb_fp5(0x04, claimed_v)
 
     cur_sum = claimed_v
     cur_vars = cfg["num_vars"]
-    all_alphas: List[Tuple[int, int, int, int]] = []
+    all_alphas: List[Fp5] = []
     verifier_hashes = 0
 
-    constraints: List[Tuple[int, Tuple[int, int, int, int], str, Any]] = [
-        (0, FP4_ONE, "full", list(z))
+    constraints: List[Tuple[int, Fp5, str, Any]] = [
+        (0, FP5_ONE, "full", list(z))
     ]
-    tr.absorb_fp4(0x06, extra_val)
-    gamma_extra = tr.challenge_fp4()
+    tr.absorb_fp5(0x06, extra_val)
+    gamma_extra = tr.challenge_fp5()
     constraints.append((0, gamma_extra, "sparse", list(extra_terms)))
-    cur_sum = fp4_add(cur_sum, fp4_mul(gamma_extra, extra_val))
+    cur_sum = fp5_add(cur_sum, fp5_mul(gamma_extra, extra_val))
 
-    def verify_sc(k: int) -> List[Tuple[int, int, int, int]]:
+    def verify_sc(k: int) -> List[Fp5]:
         nonlocal cur_sum
-        flat = rd.read_fp4(k * 2)
-        alphas: List[Tuple[int, int, int, int]] = []
+        flat = rd.read_fp5(k * 2)
+        alphas: List[Fp5] = []
         for i in range(0, len(flat), 2):
             g0, g2 = flat[i], flat[i + 1]
-            g1 = fp4_sub(cur_sum, g0)
-            tr.absorb_fp4(0x10, g0)
-            tr.absorb_fp4(0x11, g2)
-            alpha = tr.challenge_fp4()
+            g1 = fp5_sub(cur_sum, g0)
+            tr.absorb_fp5(0x10, g0)
+            tr.absorb_fp5(0x11, g2)
+            alpha = tr.challenge_fp5()
             cur_sum = eval_deg2_012(g0, g1, g2, alpha)
             alphas.append(alpha)
             all_alphas.append(alpha)
@@ -939,10 +978,10 @@ def verify_whir_chained(
         root_r = root_r_raw + b"\x00" * (32 - digest_bytes)
         tr.absorb_bytes(0x20, root_r[:digest_bytes])
 
-        ood_pts = [tr.challenge_ood_fp4() for _ in range(cfg["ood_samples"])]
-        ood_vals = rd.read_fp4(cfg["ood_samples"])
+        ood_pts = [tr.challenge_ood_fp5() for _ in range(cfg["ood_samples"])]
+        ood_vals = rd.read_fp5(cfg["ood_samples"])
         for v in ood_vals:
-            tr.absorb_fp4(0x21, v)
+            tr.absorb_fp5(0x21, v)
 
         pow_nonce = rd.read_u64()
         tr.verify_pow(pow_nonce, cfg["pow_bits"][r - 1])
@@ -954,8 +993,8 @@ def verify_whir_chained(
         coset_sz = 1 << prev_k
 
         leaf_hashes: List[bytes] = []
-        shift_pts: List[Tuple[int, int, int, int]] = []
-        shift_vals: List[Tuple[int, int, int, int]] = []
+        shift_pts: List[Fp5] = []
+        shift_vals: List[Fp5] = []
 
         if prev_is_base:
             flat_leaves = rd.read_fp(n_uniq * coset_sz)
@@ -964,19 +1003,19 @@ def verify_whir_chained(
                 packed = pack_fp_slice(sl)
                 leaf_hashes.append(hash_leaf(0x01, packed, digest_bytes))
                 verifier_hashes += (len(packed) + 64) // 64
-                as_fp4 = [fp4_from_fp(x) for x in sl]
-                folded_val, y_pt = fold_bitrev_coset(as_fp4, idx, prev_dom_log2, prev_alphas)
-                shift_pts.append(fp4_from_fp(y_pt))
+                as_fp5 = [fp5_from_fp(x) for x in sl]
+                folded_val, y_pt = fold_bitrev_coset(as_fp5, idx, prev_dom_log2, prev_alphas)
+                shift_pts.append(fp5_from_fp(y_pt))
                 shift_vals.append(folded_val)
         else:
-            flat_leaves = rd.read_fp4(n_uniq * coset_sz)
+            flat_leaves = rd.read_fp5(n_uniq * coset_sz)
             for i, idx in enumerate(sorted_idx):
                 sl = flat_leaves[i * coset_sz:(i + 1) * coset_sz]
-                packed = pack_fp4_slice(sl)
+                packed = pack_fp5_slice(sl)
                 leaf_hashes.append(hash_leaf(0x02, packed, digest_bytes))
                 verifier_hashes += (len(packed) + 64) // 64
                 folded_val, y_pt = fold_bitrev_coset(sl, idx, prev_dom_log2, prev_alphas)
-                shift_pts.append(fp4_from_fp(y_pt))
+                shift_pts.append(fp5_from_fp(y_pt))
                 shift_vals.append(folded_val)
 
         sib_len = rd.read_u32()
@@ -984,16 +1023,16 @@ def verify_whir_chained(
         verifier_hashes += verify_octopus(prev_root, prev_height, digest_bytes, sorted_idx, leaf_hashes, sib_bytes)
 
         start_var = len(all_alphas)
-        gamma = tr.challenge_fp4()
+        gamma = tr.challenge_fp5()
         g_pow = gamma
         for pt, val in zip(ood_pts, ood_vals):
             constraints.append((start_var, g_pow, "univ", pt))
-            cur_sum = fp4_add(cur_sum, fp4_mul(g_pow, val))
-            g_pow = fp4_mul(g_pow, gamma)
+            cur_sum = fp5_add(cur_sum, fp5_mul(g_pow, val))
+            g_pow = fp5_mul(g_pow, gamma)
         for pt, val in zip(shift_pts, shift_vals):
             constraints.append((start_var, g_pow, "univ", pt))
-            cur_sum = fp4_add(cur_sum, fp4_mul(g_pow, val))
-            g_pow = fp4_mul(g_pow, gamma)
+            cur_sum = fp5_add(cur_sum, fp5_mul(g_pow, val))
+            g_pow = fp5_mul(g_pow, gamma)
 
         prev_alphas = verify_sc(cfg["fold_ks"][r])
         prev_root = root_r
@@ -1004,9 +1043,9 @@ def verify_whir_chained(
 
     # Final small polynomial in the clear
     final_len = 1 << cur_vars
-    final_coeffs = rd.read_fp4(final_len)
+    final_coeffs = rd.read_fp5(final_len)
     for c in final_coeffs:
-        tr.absorb_fp4(0x30, c)
+        tr.absorb_fp5(0x30, c)
 
     # Final PoW + STIR check against last Merkle tree
     final_pow_nonce = rd.read_u64()
@@ -1026,20 +1065,20 @@ def verify_whir_chained(
             packed = pack_fp_slice(sl)
             leaf_hashes.append(hash_leaf(0x01, packed, digest_bytes))
             verifier_hashes += (len(packed) + 64) // 64
-            as_fp4 = [fp4_from_fp(x) for x in sl]
-            folded_val, y_pt = fold_bitrev_coset(as_fp4, idx, prev_dom_log2, prev_alphas)
-            expected_val = eval_univariate_fp4(final_coeffs, fp4_from_fp(y_pt))
+            as_fp5 = [fp5_from_fp(x) for x in sl]
+            folded_val, y_pt = fold_bitrev_coset(as_fp5, idx, prev_dom_log2, prev_alphas)
+            expected_val = eval_univariate_fp5(final_coeffs, fp5_from_fp(y_pt))
             if folded_val != expected_val:
                 raise VerifyError("whir: final STIR evaluation mismatch")
     else:
-        flat_leaves = rd.read_fp4(n_uniq * coset_sz)
+        flat_leaves = rd.read_fp5(n_uniq * coset_sz)
         for i, idx in enumerate(sorted_idx):
             sl = flat_leaves[i * coset_sz:(i + 1) * coset_sz]
-            packed = pack_fp4_slice(sl)
+            packed = pack_fp5_slice(sl)
             leaf_hashes.append(hash_leaf(0x02, packed, digest_bytes))
             verifier_hashes += (len(packed) + 64) // 64
             folded_val, y_pt = fold_bitrev_coset(sl, idx, prev_dom_log2, prev_alphas)
-            expected_val = eval_univariate_fp4(final_coeffs, fp4_from_fp(y_pt))
+            expected_val = eval_univariate_fp5(final_coeffs, fp5_from_fp(y_pt))
             if folded_val != expected_val:
                 raise VerifyError("whir: final STIR evaluation mismatch")
 
@@ -1052,36 +1091,36 @@ def verify_whir_chained(
     folded_vars = len(all_alphas)
     if folded_vars + cur_vars != cfg["num_vars"]:
         raise VerifyError("whir: folded_vars + cur_vars != num_vars")
-    expected_sum = FP4_ZERO
+    expected_sum = FP5_ZERO
     for start_var, coeff, kind, data in constraints:
         if kind == "full":
             prefix = coeff
             for i in range(start_var, folded_vars):
                 a = all_alphas[i]
-                prefix = fp4_mul(prefix, fp4_add(fp4_sub(FP4_ONE, a), fp4_mul(a, data[i])))
-            tail_eval = eval_multilinear_fp4(final_coeffs, data[folded_vars:])
-            expected_sum = fp4_add(expected_sum, fp4_mul(prefix, tail_eval))
+                prefix = fp5_mul(prefix, fp5_add(fp5_sub(FP5_ONE, a), fp5_mul(a, data[i])))
+            tail_eval = eval_multilinear_fp5(final_coeffs, data[folded_vars:])
+            expected_sum = fp5_add(expected_sum, fp5_mul(prefix, tail_eval))
         elif kind == "univ":
             prefix = coeff
             y_pow = data
             for i in range(start_var, folded_vars):
                 a = all_alphas[i]
-                prefix = fp4_mul(prefix, fp4_add(fp4_sub(FP4_ONE, a), fp4_mul(a, y_pow)))
-                y_pow = fp4_mul(y_pow, y_pow)
-            tail_eval = eval_univariate_fp4(final_coeffs, y_pow)
-            expected_sum = fp4_add(expected_sum, fp4_mul(prefix, tail_eval))
+                prefix = fp5_mul(prefix, fp5_add(fp5_sub(FP5_ONE, a), fp5_mul(a, y_pow)))
+                y_pow = fp5_mul(y_pow, y_pow)
+            tail_eval = eval_univariate_fp5(final_coeffs, y_pow)
+            expected_sum = fp5_add(expected_sum, fp5_mul(prefix, tail_eval))
         elif kind == "sparse":
             lo_mask = (1 << folded_vars) - 1
-            acc = FP4_ZERO
+            acc = FP5_ZERO
             for idx, c in data:
                 lo = idx & lo_mask
                 hi = idx >> folded_vars
-                eq_lo = FP4_ONE
+                eq_lo = FP5_ONE
                 for b in range(folded_vars):
                     a = all_alphas[b]
-                    eq_lo = fp4_mul(eq_lo, a if ((lo >> b) & 1) else fp4_sub(FP4_ONE, a))
-                acc = fp4_add(acc, fp4_mul(fp4_mul(c, eq_lo), final_coeffs[hi]))
-            expected_sum = fp4_add(expected_sum, fp4_mul(coeff, acc))
+                    eq_lo = fp5_mul(eq_lo, a if ((lo >> b) & 1) else fp5_sub(FP5_ONE, a))
+                acc = fp5_add(acc, fp5_mul(fp5_mul(c, eq_lo), final_coeffs[hi]))
+            expected_sum = fp5_add(expected_sum, fp5_mul(coeff, acc))
         else:
             raise VerifyError(f"internal error: unknown constraint kind {kind}")
 
@@ -1096,116 +1135,114 @@ def verify_proof(claim: dict, proof: bytes) -> dict:
     journal = claim["journal"]
     seed_len = claim["seed_len"]
 
-    # Exact deterministic BIP-86 circuit layout parameters (verified for all seed_len in 16..=64)
+    # Exact deterministic BIP-86 circuit layout parameters over Fp5 (verified for all seed_len in 16..=64)
     log_c = 16
     m_bot = 16
     m_top = 2
     n_top = 1 << m_top
     log_w = 19
     n_words = (seed_len + 7) // 8
-    sc3_mask_start = 500_172 + 33 * (n_words - 2)
+    sc3_mask_start = 500_517 + 33 * (n_words - 2)
 
     rd = ByteReader(proof)
     root_w_raw = rd.read_bytes(digest_bytes)
     root_w = root_w_raw + b"\x00" * (32 - digest_bytes)
 
-    tr = Transcript(b"bip32-pq-zkp:zk-spartan-whir-gkr:v6")
+    tr = Transcript(b"bip32-pq-zkp:zk-spartan-whir-gkr:v7")
     tr.absorb_bytes(0x01, journal)
     for b in journal[:72]:
         tr.absorb_bytes(0x02, struct.pack("<I", b))
     tr.absorb_bytes(0x03, root_w[:digest_bytes])
 
-    _beta = tr.challenge_fp4()
-    _gamma = tr.challenge_fp4()
+    _beta = tr.challenge_fp5()
+    _gamma = tr.challenge_fp5()
 
     # 1. Gruen eq-factored CFS17 Sumcheck 1 (R1CS Zero-Check, degree 2, 16 rounds)
-    tau_c = [tr.challenge_fp4_nonzero() for _ in range(log_c)]
-    s_r1 = rd.read_fp4(1)[0]
-    tr.absorb_fp4(0x48, s_r1)
-    rho_1 = tr.challenge_fp4()
+    tau_c = [tr.challenge_fp5_nonzero() for _ in range(log_c)]
+    s_r1 = rd.read_fp5(1)[0]
+    tr.absorb_fp5(0x48, s_r1)
+    rho_1 = tr.challenge_fp5()
 
-    sc1 = rd.read_fp4(log_c * SC1_DEG)
-    r_c: List[Tuple[int, int, int, int]] = []
-    sum1 = fp4_mul(rho_1, s_r1)
+    sc1 = rd.read_fp5(log_c * SC1_DEG)
+    r_c: List[Fp5] = []
+    sum1 = fp5_mul(rho_1, s_r1)
     for i, tk in enumerate(tau_c):
         h0, h2 = sc1[2 * i], sc1[2 * i + 1]
-        h1 = fp4_mul(fp4_sub(sum1, fp4_mul(fp4_sub(FP4_ONE, tk), h0)), fp4_inv(tk))
-        tr.absorb_fp4(0x40, h0)
-        tr.absorb_fp4(0x41, h2)
-        r = tr.challenge_fp4()
+        h1 = fp5_mul(fp5_sub(sum1, fp5_mul(fp5_sub(FP5_ONE, tk), h0)), fp5_inv(tk))
+        tr.absorb_fp5(0x40, h0)
+        tr.absorb_fp5(0x41, h2)
+        r = tr.challenge_fp5()
         r_c.append(r)
         sum1 = eval_deg2_012(h0, h1, h2, r)
 
-    v_a, v_b, v_c, v_r1 = rd.read_fp4(4)
-    lhs_sc1 = fp4_add(fp4_sub(fp4_mul(v_a, v_b), v_c), fp4_mul(rho_1, v_r1))
+    v_a, v_b, v_c, v_r1 = rd.read_fp5(4)
+    lhs_sc1 = fp5_add(fp5_sub(fp5_mul(v_a, v_b), v_c), fp5_mul(rho_1, v_r1))
     if lhs_sc1 != sum1:
         raise VerifyError("spartan: Gruen SC1 final zero-check evaluation failed")
-    tr.absorb_fp4(0x50, v_a)
-    tr.absorb_fp4(0x51, v_b)
-    tr.absorb_fp4(0x52, v_c)
-    tr.absorb_fp4(0x53, v_r1)
+    tr.absorb_fp5(0x50, v_a)
+    tr.absorb_fp5(0x51, v_b)
+    tr.absorb_fp5(0x52, v_c)
+    tr.absorb_fp5(0x53, v_r1)
 
     # 2. Gruen eq-factored CFS17 8-Layer LogUp-GKR Tree (7 x 4-ary deg-4 + 1 x 5-ary deg-5)
     expected_gkr_elems = 2 * n_top
     m_iter = m_top
-    num_up_layers = 0
     while m_iter < m_bot:
         expected_gkr_elems += 1 + m_iter * LOGUP_UP_DEG + 2 * LOGUP_UP_K + 1
         m_iter += 2
-        num_up_layers += 1
     expected_gkr_elems += 1 + m_bot * LOGUP_BOT_DEG + 2 * LOGUP_BOT_K + 1
 
-    gkr_flat = rd.read_fp4(expected_gkr_elems)
+    gkr_flat = rd.read_fp5(expected_gkr_elems)
     gp = 0
     top_p = gkr_flat[gp:gp + n_top]
     gp += n_top
     top_q = gkr_flat[gp:gp + n_top]
     gp += n_top
 
-    frac_sum = FP4_ZERO
+    frac_sum = FP5_ZERO
     for i in range(n_top):
-        if top_q[i] == FP4_ZERO:
+        if top_q[i] == FP5_ZERO:
             raise VerifyError("spartan: LogUp-GKR zero top denominator")
-        frac_sum = fp4_add(frac_sum, fp4_mul(top_p[i], fp4_inv(top_q[i])))
-    if frac_sum != FP4_ZERO:
+        frac_sum = fp5_add(frac_sum, fp5_mul(top_p[i], fp5_inv(top_q[i])))
+    if frac_sum != FP5_ZERO:
         raise VerifyError("spartan: LogUp-GKR top fractional sum != 0")
 
     for v in top_p:
-        tr.absorb_fp4(0x58, v)
+        tr.absorb_fp5(0x58, v)
     for v in top_q:
-        tr.absorb_fp4(0x59, v)
+        tr.absorb_fp5(0x59, v)
 
-    r_cur = [tr.challenge_fp4_nonzero() for _ in range(m_top)]
+    r_cur = [tr.challenge_fp5_nonzero() for _ in range(m_top)]
     eq_top = build_eq_table(r_cur)
-    claim_p = FP4_ZERO
-    claim_q = FP4_ZERO
+    claim_p = FP5_ZERO
+    claim_q = FP5_ZERO
     for i in range(n_top):
-        claim_p = fp4_add(claim_p, fp4_mul(top_p[i], eq_top[i]))
-        claim_q = fp4_add(claim_q, fp4_mul(top_q[i], eq_top[i]))
+        claim_p = fp5_add(claim_p, fp5_mul(top_p[i], eq_top[i]))
+        claim_q = fp5_add(claim_q, fp5_mul(top_q[i], eq_top[i]))
 
     m_cur = m_top
     num_gkr_layers = 0
     while m_cur < m_bot:
-        lam = tr.challenge_fp4()
+        lam = tr.challenge_fp5()
         s_mk = gkr_flat[gp]
         gp += 1
-        tr.absorb_fp4(0x5A, s_mk)
-        rho_mk = tr.challenge_fp4()
+        tr.absorb_fp5(0x5A, s_mk)
+        rho_mk = tr.challenge_fp5()
 
         sc_slice = gkr_flat[gp:gp + m_cur * LOGUP_UP_DEG]
         gp += m_cur * LOGUP_UP_DEG
-        r_next: List[Tuple[int, int, int, int]] = []
-        run_sum = fp4_add(fp4_add(claim_p, fp4_mul(lam, claim_q)), fp4_mul(rho_mk, s_mk))
+        r_next: List[Fp5] = []
+        run_sum = fp5_add(fp5_add(claim_p, fp5_mul(lam, claim_q)), fp5_mul(rho_mk, s_mk))
         for j, tk in enumerate(r_cur):
             ch = sc_slice[j * LOGUP_UP_DEG:(j + 1) * LOGUP_UP_DEG]
-            h = [FP4_ZERO] * (LOGUP_UP_DEG + 1)
+            h = [FP5_ZERO] * (LOGUP_UP_DEG + 1)
             h[0] = ch[0]
-            h[1] = fp4_mul(fp4_sub(run_sum, fp4_mul(fp4_sub(FP4_ONE, tk), h[0])), fp4_inv(tk))
-            tr.absorb_fp4(0x60, h[0])
+            h[1] = fp5_mul(fp5_sub(run_sum, fp5_mul(fp5_sub(FP5_ONE, tk), h[0])), fp5_inv(tk))
+            tr.absorb_fp5(0x60, h[0])
             for t in range(2, LOGUP_UP_DEG + 1):
                 h[t] = ch[t - 1]
-                tr.absorb_fp4(0x61, h[t])
-            r = tr.challenge_fp4_nonzero()
+                tr.absorb_fp5(0x61, h[t])
+            r = tr.challenge_fp5_nonzero()
             r_next.append(r)
             run_sum = eval_deg_n(h, r)
 
@@ -1217,48 +1254,48 @@ def verify_proof(claim: dict, proof: bytes) -> dict:
         gp += 1
 
         gp_val, gq_val = eval_frac_gate(vp, vq)
-        if fp4_add(fp4_add(gp_val, fp4_mul(lam, gq_val)), fp4_mul(rho_mk, v_mk)) != run_sum:
+        if fp5_add(fp5_add(gp_val, fp5_mul(lam, gq_val)), fp5_mul(rho_mk, v_mk)) != run_sum:
             raise VerifyError(f"spartan: LogUp-GKR 4-ary layer (m={m_cur}) check failed")
         for k in range(LOGUP_UP_K):
-            tr.absorb_fp4(0x62, vp[k])
-            tr.absorb_fp4(0x63, vq[k])
-        tr.absorb_fp4(0x66, v_mk)
+            tr.absorb_fp5(0x62, vp[k])
+            tr.absorb_fp5(0x63, vq[k])
+        tr.absorb_fp5(0x66, v_mk)
         num_gkr_layers += 1
 
-        u0 = tr.challenge_fp4_nonzero()
-        u1 = tr.challenge_fp4_nonzero()
-        o0 = fp4_sub(FP4_ONE, u0)
-        o1 = fp4_sub(FP4_ONE, u1)
-        w = (fp4_mul(o0, o1), fp4_mul(u0, o1), fp4_mul(o0, u1), fp4_mul(u0, u1))
-        claim_p = FP4_ZERO
-        claim_q = FP4_ZERO
+        u0 = tr.challenge_fp5_nonzero()
+        u1 = tr.challenge_fp5_nonzero()
+        o0 = fp5_sub(FP5_ONE, u0)
+        o1 = fp5_sub(FP5_ONE, u1)
+        w = (fp5_mul(o0, o1), fp5_mul(u0, o1), fp5_mul(o0, u1), fp5_mul(u0, u1))
+        claim_p = FP5_ZERO
+        claim_q = FP5_ZERO
         for k in range(4):
-            claim_p = fp4_add(claim_p, fp4_mul(w[k], vp[k]))
-            claim_q = fp4_add(claim_q, fp4_mul(w[k], vq[k]))
+            claim_p = fp5_add(claim_p, fp5_mul(w[k], vp[k]))
+            claim_q = fp5_add(claim_q, fp5_mul(w[k], vq[k]))
         r_cur = [u0, u1] + r_next
         m_cur += 2
 
     # Bottom 5-ary GKR layer
-    lam_bot = tr.challenge_fp4()
+    lam_bot = tr.challenge_fp5()
     s_mk_bot = gkr_flat[gp]
     gp += 1
-    tr.absorb_fp4(0x5A, s_mk_bot)
-    rho_bot = tr.challenge_fp4()
+    tr.absorb_fp5(0x5A, s_mk_bot)
+    rho_bot = tr.challenge_fp5()
 
     bot_sc = gkr_flat[gp:gp + m_bot * LOGUP_BOT_DEG]
     gp += m_bot * LOGUP_BOT_DEG
-    r_bot: List[Tuple[int, int, int, int]] = []
-    run_bot = fp4_add(fp4_add(claim_p, fp4_mul(lam_bot, claim_q)), fp4_mul(rho_bot, s_mk_bot))
+    r_bot: List[Fp5] = []
+    run_bot = fp5_add(fp5_add(claim_p, fp5_mul(lam_bot, claim_q)), fp5_mul(rho_bot, s_mk_bot))
     for j, tk in enumerate(r_cur):
         ch = bot_sc[j * LOGUP_BOT_DEG:(j + 1) * LOGUP_BOT_DEG]
-        h = [FP4_ZERO] * (LOGUP_BOT_DEG + 1)
+        h = [FP5_ZERO] * (LOGUP_BOT_DEG + 1)
         h[0] = ch[0]
-        h[1] = fp4_mul(fp4_sub(run_bot, fp4_mul(fp4_sub(FP4_ONE, tk), h[0])), fp4_inv(tk))
-        tr.absorb_fp4(0x60, h[0])
+        h[1] = fp5_mul(fp5_sub(run_bot, fp5_mul(fp5_sub(FP5_ONE, tk), h[0])), fp5_inv(tk))
+        tr.absorb_fp5(0x60, h[0])
         for t in range(2, LOGUP_BOT_DEG + 1):
             h[t] = ch[t - 1]
-            tr.absorb_fp4(0x61, h[t])
-        r = tr.challenge_fp4_nonzero()
+            tr.absorb_fp5(0x61, h[t])
+        r = tr.challenge_fp5_nonzero()
         r_bot.append(r)
         run_bot = eval_deg_n(h, r)
 
@@ -1272,33 +1309,33 @@ def verify_proof(claim: dict, proof: bytes) -> dict:
         raise VerifyError("spartan: internal GKR length mismatch")
 
     gp_bot, gq_bot = eval_frac_gate(vp_bot, vq_bot)
-    if fp4_add(fp4_add(gp_bot, fp4_mul(lam_bot, gq_bot)), fp4_mul(rho_bot, v_mk_bot)) != run_bot:
+    if fp5_add(fp5_add(gp_bot, fp5_mul(lam_bot, gq_bot)), fp5_mul(rho_bot, v_mk_bot)) != run_bot:
         raise VerifyError("spartan: LogUp-GKR 5-ary bottom layer check failed")
     for k in range(LOGUP_BOT_K):
-        tr.absorb_fp4(0x64, vp_bot[k])
-        tr.absorb_fp4(0x65, vq_bot[k])
-    tr.absorb_fp4(0x66, v_mk_bot)
+        tr.absorb_fp5(0x64, vp_bot[k])
+        tr.absorb_fp5(0x65, vq_bot[k])
+    tr.absorb_fp5(0x66, v_mk_bot)
     num_gkr_layers += 1
 
     # 3. Replay Sumcheck 3 transcript -> `r_w`, `v_w`, `v_r3`
     for _ in range(3 + 2 * LOGUP_BOT_K + 2 + 2 * num_gkr_layers):
-        tr.challenge_fp4()
+        tr.challenge_fp5()
 
-    s_r3 = rd.read_fp4(1)[0]
-    tr.absorb_fp4(0x49, s_r3)
-    _rho_3 = tr.challenge_fp4()
+    s_r3 = rd.read_fp5(1)[0]
+    tr.absorb_fp5(0x49, s_r3)
+    _rho_3 = tr.challenge_fp5()
 
-    sc3 = rd.read_fp4(log_w * 2)
-    r_w: List[Tuple[int, int, int, int]] = []
+    sc3 = rd.read_fp5(log_w * 2)
+    r_w: List[Fp5] = []
     for i in range(log_w):
         g0, g2 = sc3[2 * i], sc3[2 * i + 1]
-        tr.absorb_fp4(0x46, g0)
-        tr.absorb_fp4(0x47, g2)
-        r_w.append(tr.challenge_fp4())
+        tr.absorb_fp5(0x46, g0)
+        tr.absorb_fp5(0x47, g2)
+        r_w.append(tr.challenge_fp5())
 
-    v_w, v_r3 = rd.read_fp4(2)
-    tr.absorb_fp4(0x56, v_w)
-    tr.absorb_fp4(0x57, v_r3)
+    v_w, v_r3 = rd.read_fp5(2)
+    tr.absorb_fp5(0x56, v_w)
+    tr.absorb_fp5(0x57, v_r3)
 
     # 4. Complete Chained Single-Poly WHIR Opening Verification (poly_w(r_w) AND R_sc3!)
     len_w = rd.read_u32()
@@ -1306,16 +1343,16 @@ def verify_proof(claim: dict, proof: bytes) -> dict:
     rd.ensure_eof("spartan")
 
     scale_w, u_w = mle_point_to_whir_pow_point(r_w)
-    beta_r3 = tr.challenge_fp4()
-    extra_terms = cfs_mask_sc3_linear_terms_19(sc3_mask_start, r_w, FP4_ONE, beta_r3)
-    extra_val = fp4_add(s_r3, fp4_mul(beta_r3, v_r3))
+    beta_r3 = tr.challenge_fp5()
+    extra_terms = cfs_mask_sc3_linear_terms_19(sc3_mask_start, r_w, FP5_ONE, beta_r3)
+    extra_val = fp5_add(s_r3, fp5_mul(beta_r3, v_r3))
 
     whir_hashes = verify_whir_chained(
         cfg,
         tr,
         root_w,
         u_w,
-        fp4_mul(v_w, fp4_inv(scale_w)),
+        fp5_mul(v_w, fp5_inv(scale_w)),
         extra_terms,
         extra_val,
         whir_bytes,
@@ -1331,7 +1368,7 @@ def verify_proof(claim: dict, proof: bytes) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Zero-dependency independent Python 3 wire & crypto verifier for bip32-pq-opt"
+        description="Zero-dependency independent Python 3 wire & crypto verifier for bip32-pq-opt (Fp5)"
     )
     parser.add_argument("--proof", required=True, help="Path to proof.bin")
     parser.add_argument("--claim", required=True, help="Path to claim.json")
@@ -1352,8 +1389,8 @@ def main() -> int:
         print(f"WIRE VERIFY FAIL: {exc}", file=sys.stderr)
         return 1
 
-    print("=== bip32-pq-opt INDEPENDENT PYTHON WIRE+CRYPTO VERIFY PASS ===")
-    print(f"  Profile            : {claim['profile']} (Lean 4 WHIR soundness policy checked)")
+    print("=== bip32-pq-opt INDEPENDENT PYTHON WIRE+CRYPTO VERIFY PASS (KoalaBear F_p5) ===")
+    print(f"  Profile            : {claim['profile']} (Lean 4 WHIR soundness policy checked, >136b F_p5 field)")
     print(f"  Claim Version      : v{claim['claim_version']} (seed_len={claim['seed_len']} B, journal={len(claim['journal'])} B)")
     print(f"  Taproot Output Key : {claim['taproot_key']}")
     print(f"  Path Commitment    : {claim['path_commit']}")

@@ -2,10 +2,10 @@
 //! (`/dev/urandom` on Unix/macOS, `BCryptGenRandom` on Windows) + volatile secret zeroization!
 //!
 //! Uses 256 bits of fresh OS entropy per prover invocation to key a hardware-accelerated
-//! SHA-256 CTR-DRBG, generating unbiased KoalaBear `Fp` and `Fp4` blinding values, and
+//! SHA-256 CTR-DRBG, generating unbiased KoalaBear `Fp` and `Fp5` blinding values, and
 //! wipes all key/buffer material via `write_volatile` + `SeqCst` fence on `Drop`.
 
-use crate::koala::{Fp, Fp4, KOALA_P};
+use crate::koala::{Fp, Fp5, KOALA_P};
 use crate::sha_hw::sha256_compress_fast;
 use std::ptr::write_volatile;
 use std::sync::atomic::{compiler_fence, Ordering};
@@ -35,9 +35,9 @@ pub fn zeroize_fp(buf: &mut [Fp]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Securely wipe a slice of KoalaBear `Fp4` elements (CFS17 masks / folded polynomials) using volatile writes.
+/// Securely wipe a slice of KoalaBear `Fp5` elements (CFS17 masks / folded polynomials) using volatile writes.
 #[inline(never)]
-pub fn zeroize_fp4(buf: &mut [Fp4]) {
+pub fn zeroize_fp5(buf: &mut [Fp5]) {
     for x in buf.iter_mut() {
         for lane in x.0.iter_mut() {
             unsafe { write_volatile(&mut lane.0, 0u32) };
@@ -190,10 +190,11 @@ impl ZkRng {
         }
     }
 
-    /// Uniformly random KoalaBear `Fp4` element.
+    /// Uniformly random KoalaBear `Fp5` element.
     #[inline]
-    pub fn next_fp4(&mut self) -> Fp4 {
-        Fp4([
+    pub fn next_fp5(&mut self) -> Fp5 {
+        Fp5([
+            self.next_fp(),
             self.next_fp(),
             self.next_fp(),
             self.next_fp(),
