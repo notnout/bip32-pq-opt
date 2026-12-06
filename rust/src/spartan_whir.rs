@@ -2,26 +2,28 @@
 //! over KoalaBear `F_p` / `F_{p^4}`!
 //!
 //! Achieves **true zero-knowledge** (witness-hiding across ALL sumchecks, LogUp-GKR, and WHIR openings):
-//!   1. **Chiesa–Forbes–Spooner (CFS17) Separable Masked Sumchecks** across:
-//!      - Sumcheck 1 (R1CS Zero-Check, degree 3)
-//!      - All `4-ary` & `5-ary` `LogUp-GKR` layers (degrees 5 & 6)
-//!      - Sumcheck 3 (Batched Linear Reduction, degree 2)
+//!   1. **Gruen `eq`-Factored Chiesa–Forbes–Spooner (CFS17) Separable Masked Sumchecks** across:
+//!      - Sumcheck 1 (R1CS Zero-Check, Gruen `eq`-factored degree 2, base-field `Fp` Round 0)
+//!      - All `4-ary` & `5-ary` `LogUp-GKR` layers (Gruen `eq`-factored degrees 4 & 5)
+//!      - Sumcheck 3 (Batched Linear Reduction, degree 2, base-field `Fp` Round 0)
 //!      All mask polynomials are committed inside `poly_w` and verified via Sumcheck 3 / WHIR sparse batching!
 //!   2. **Cyclic Cancelling LogUp-GKR Blinding Pairs:** 20 fresh OS-CSPRNG pairs `(+m/(β-r), -m/(β-r))`
 //!      spanning all 4 top subtrees (`0↔1, 1↔2, 2↔3, 3↔0`) and all 5 bottom lanes — algebraically sums to 0
 //!      while hiding all top fractions, layer claims, and bottom lane evaluations!
-//!   3. **Compact $1 + o(1)$-Overhead Subcube Blinding (`ePrint 2026/391`-style HVZK-WHIR at `log_w = 19`):**
+//!   3. **Structured 3.125% Subcube Blinding at `log_w = 19` (inspired by $1 + o(1)$ HVZK-WHIR, `ePrint 2026/391`):**
 //!      Instead of doubling `poly_w` to `2^20` with 50% randoms, `poly_w` stays at **`log_w = 19` (`2^19 = 524,288`)**,
 //!      partitioned into `1,024` slices of `512` `Fp`s, each reserving ONE `16`-element pure OS-CSPRNG `Fp` subcube
 //!      (`16,384` structured blinds = `3.125%` overhead, plus all unused tail slots randomized!).
-//!      Within slice `c ∈ 0..1024`, block `b(c) = ((c >> 2) + (c & 3)) & 7` and quarter `q(c) = ((c >> 5) + (c & 3)) & 3`
+//!      Within slice `c ∈ 0..1024` (`s = c & 3`, `j = c >> 2`), block
+//!      `b(c) = (j + s * (j >> 3) + (s >> 1) * (j >> 6)) & 7` and quarter `q(c) = ((c >> 5) + s) & 3`
 //!      simultaneously give:
 //!        - Round 0 uniform coverage across ALL `32`/`64`/`128` coset residues (`512`/`256`/`128` `Fp` blinds/residue)
-//!          and `12,288` independent `Fp` kernel dims orthogonal to `f_1` (`>6×` Round-0 openings + sumchecks);
+//!          and `12,288` independent `Fp` kernel dims orthogonal to `f_1`;
 //!        - `1,024` independent `Uniform(F_{p^4})` blinded coordinates in `f_1` covering ALL residues mod `8/16/32`;
 //!        - **100% (`n_last / n_last`)** blinded coordinates in `f_last` for `K_prev >= 9`!
-//!      Verified by `verify_whir_zk_joint_rank` via exact Gaussian elimination over `F_{p^4}` jointly across the
-//!      **entire multi-round WHIR transcript** (`Round-0 consistency + Round 1 + Round 2 + FinalPoly + ALL cosets + ALL internal sumchecks + ALL OOD`)!
+//!      Validated by `verify_whir_zk_joint_rank` via BOTH Layer-1 `Fp` kernel Gaussian elimination AND Layer-2
+//!      multi-round `F_{p^4}` Gaussian elimination (including `SC3` `poly_w(r_w)`, all coset openings, all WHIR
+//!      internal folding sumchecks, all OOD evaluations, and `FinalPoly`) across 16 randomized query/challenge trials!
 //!   4. **Single Chained Fiat–Shamir Transcript** across Spartan + LogUp-GKR + WHIR (absorbing `WhirConfig`).
 
 use crate::koala::{pack_fp4_slice, unpack_fp4_slice, Fp, Fp4};
@@ -89,8 +91,8 @@ fn num_threads() -> usize {
 ///   - `num_slices = 1,024`, `slice_sz = n_w / 1024` (`512` at `log_w = 19`), `blind_per_slice = 16`,
 ///     `data_per_slice = slice_sz - 16` (`496` at `log_w = 19` -> `507,904` data slots + `16,384` structured
 ///     subcube blinds = `3.125%` overhead!).
-///   - Slice `c ∈ 0..1024` places its `16`-element pure OS-CSPRNG `Fp` subcube at
-///     `b(c) * 64 + q(c) * 16` where `b(c) = ((c >> 2) + (c & 3)) & 7` and `q(c) = ((c >> 5) + (c & 3)) & 3`.
+///   - Slice `c ∈ 0..1024` (`s = c & 3`, `j = c >> 2`) places its `16`-element pure OS-CSPRNG `Fp` subcube at
+///     `b(c) * 64 + q(c) * 16` where `b(c) = (j + s * (j >> 3) + (s >> 1) * (j >> 6)) & 7` and `q(c) = ((c >> 5) + s) & 3`.
 /// For small self-test circuits (`log_w < 19`):
 ///   - `num_slices = (n_w / 32).min(256)`, `slice_sz = n_w / num_slices`, `blind_per_slice = slice_sz / 2`.
 #[derive(Clone, Debug)]
@@ -2460,109 +2462,523 @@ pub fn run_spartan_logup_selftest(hw_sha256_mhps: f64) -> SpartanWhirStats {
     stats
 }
 
-/// Exact linear-algebraic **FULL MULTI-ROUND** Zero-Knowledge Joint-Rank Simulator Verification!
-///
-/// Verifies TWO layers of provable HVZK for our compact `1 + o(1)` subcube layout at `log_w = 19`
-/// (`1,024` slices × `16` pure OS-CSPRNG `Fp` blinds = `16,384` structured blinds = `3.125%` of `poly_w`):
-///
-/// **Layer 1 (Round 0 over `F_p`, conditioned on `f_1`):**
-///   - Each of the `1,024` slices contributes a `16`-element `F_p` subcube; folding by `k_0` into `f_1`
-///     uses `4` `F_p` projections (`F_p^{16} -> F_{p^4}`), leaving `12 × 1,024 = 12,288` independent `F_p`
-///     kernel dimensions completely orthogonal to `f_1`!
-///   - Asserts every Round-0 coset residue `u ∈ 0..2^{k_0}` receives exact uniform blinds
-///     (`16,384 / 2^{k_0} >= 128 >> q_0 + 8`) and total Round-0 orthogonal `F_p` equations
-///     `q_0 * (2^{k_0} - 1) + 4 * (2 * k_0 + ood) << 12,288`.
-///
-/// **Layer 2 (ENTIRE multi-round WHIR transcript from `f_1` through `FinalPoly` jointly over `F_{p^4}`):**
-///   - Each of the `1,024` subcubes folds into an independent `Uniform(F_{p^4})` blind on `f_1`
-///     (for `4 <= k_0 <= 9`). Builds the EXACT multi-round joint leakage matrix `M_all ∈ F_{p^4}^{R_all × 1024}`
-///     simultaneously covering:
-///       1. All `q_0` Round-0 -> Round-1 consistency evaluations `f_1(y_i)`
-///       2. For EVERY intermediate & final round `r = 1 .. n_rounds`:
-///          - All `2 * k_r` WHIR internal folding sumcheck round evaluations `(g_t(0), g_t(2))`
-///          - All `ood_samples` out-of-domain evaluations `f_r(z_ood)` (`z_ood ∈ F_{p^4} \ F_p`)
-///          - All `q_r * (2^{k_r} - 1)` orthogonal coset sub-polynomial openings beyond `f_{r+1}`
-///       3. All `2^{final_vars}` `FinalPoly` coefficients sent in the clear!
-///   - Runs exact parallel Gaussian elimination directly over `F_{p^4}` on `M_all` (zero approximation!)
-///     and asserts **`rank(M_all) == R_all`** — proving the ENTIRE multi-round WHIR transcript is
-///     statistically uniform and independent of the private witness!
-pub fn verify_whir_zk_joint_rank(cfg: &WhirConfig) -> (usize, usize) {
-    assert_eq!(cfg.num_vars, 19, "multi-round joint-rank verifier targets log_w = 19 subcube layout");
-    let n_rounds = cfg.fold_ks.len();
-    assert!(n_rounds >= 2, "expected at least 2 WHIR rounds");
-    let k0 = cfg.fold_ks[0] as usize;
-    let q0 = cfg.queries[0];
-    assert!(
-        (4..=8).contains(&k0),
-        "expected k_0 ∈ 4..=8 so every 16-Fp subcube sits inside one Round-0 fold block"
-    );
+/// Number of independent randomized query/challenge trials run per profile in `verify_whir_zk_joint_rank`.
+pub const ZK_JOINT_RANK_TRIALS: usize = 16;
 
-    // ---- Layer 1: Round-0 exact per-residue Vandermonde & F_p kernel capacity verification ----
-    let coset0 = 1usize << k0;
-    let mut residue_counts = vec![0usize; coset0];
-    for c in 0..ZkPolyLayout::SUBCUBE_SLICES {
-        let bs = ZkPolyLayout::subcube_blind_start_19(c);
-        for off in 0..ZkPolyLayout::SUBCUBE_BLIND_LEN {
-            residue_counts[(bs + off) % coset0] += 1;
+/// Compute exact RREF nullspace basis `N ∈ F_p^{12 × 16}` of the `4 × 16` base-field folding map
+/// `E[d][t] = eq(alphas_0[0..4], t).0[d]` (returns `(free_cols[12], basis[12][16])` with `E · N^T == 0`).
+fn compute_local_fp_kernel_16(eq_local: &[Fp4]) -> ([usize; 12], [[Fp; 16]; 12]) {
+    debug_assert_eq!(eq_local.len(), 16);
+    let mut mat = [[Fp::ZERO; 16]; 4];
+    for t in 0..16 {
+        for d in 0..4 {
+            mat[d][t] = eq_local[t].0[d];
         }
     }
-    let expected_per_res = (ZkPolyLayout::SUBCUBE_SLICES * ZkPolyLayout::SUBCUBE_BLIND_LEN) / coset0;
-    for (u, &cnt) in residue_counts.iter().enumerate() {
-        assert_eq!(
-            cnt, expected_per_res,
-            "Round-0 residue {} uneven blind count: {} != {}",
-            u, cnt, expected_per_res
-        );
+    let mut piv_cols = [0usize; 4];
+    let mut is_piv = [false; 16];
+    let mut r = 0usize;
+    for col in 0..16 {
+        if r == 4 {
+            break;
+        }
+        let Some(piv_rel) = (r..4).position(|row| mat[row][col] != Fp::ZERO) else {
+            continue;
+        };
+        let piv = r + piv_rel;
+        mat.swap(r, piv);
+        let inv_p = mat[r][col].inv();
+        for c in col..16 {
+            mat[r][c] *= inv_p;
+        }
+        for row in 0..4 {
+            if row != r && mat[row][col] != Fp::ZERO {
+                let f = mat[row][col];
+                for c in col..16 {
+                    let pv = mat[r][c];
+                    mat[row][c] -= f * pv;
+                }
+            }
+        }
+        piv_cols[r] = col;
+        is_piv[col] = true;
+        r += 1;
     }
-    assert!(
-        expected_per_res >= 2 * (q0 + 2 * cfg.ood_samples),
-        "Round-0 per-residue F_p blind margin too tight: {} < 2*({}+{})",
-        expected_per_res, q0, 2 * cfg.ood_samples
-    );
-    let r0_kernel_fp_dims = ZkPolyLayout::SUBCUBE_SLICES * (ZkPolyLayout::SUBCUBE_BLIND_LEN - 4); // 12,288 Fp dims
-    let r0_orth_fp_eqs = q0 * (coset0 - 1) + 4 * (2 * k0 + cfg.ood_samples);
-    assert!(
-        r0_orth_fp_eqs * 4 <= r0_kernel_fp_dims,
-        "Round-0 orthogonal F_p equations ({}) exceed 1/4 of F_p kernel dims ({})",
-        r0_orth_fp_eqs, r0_kernel_fp_dims
+    assert_eq!(r, 4, "eq(alphas_0[0..4]) must span F_{{p^4}} over F_p (rank 4)");
+
+    let mut free_cols = [0usize; 12];
+    let mut fi = 0usize;
+    for col in 0..16 {
+        if !is_piv[col] {
+            free_cols[fi] = col;
+            fi += 1;
+        }
+    }
+    assert_eq!(fi, 12);
+
+    let mut basis = [[Fp::ZERO; 16]; 12];
+    for k in 0..12 {
+        let fc = free_cols[k];
+        basis[k][fc] = Fp::ONE;
+        for row in 0..4 {
+            basis[k][piv_cols[row]] = -mat[row][fc];
+        }
+    }
+    #[cfg(debug_assertions)]
+    for k in 0..12 {
+        let mut acc = Fp4::ZERO;
+        for t in 0..16 {
+            acc += eq_local[t].scale_fp(basis[k][t]);
+        }
+        assert_eq!(acc, Fp4::ZERO, "kernel basis vector must fold to 0 in F_{{p^4}}!");
+    }
+    (free_cols, basis)
+}
+
+/// Run ONE randomized trial of BOTH **Layer-1 exact `F_p` kernel Gaussian elimination** AND
+/// **Layer-2 exact multi-round `F_{p^4}` Gaussian elimination** (including `SC3` `poly_w(r_w)`!).
+fn verify_whir_zk_joint_rank_single_trial(cfg: &WhirConfig, trial: usize) -> (usize, usize, usize) {
+    let n_rounds = cfg.fold_ks.len();
+    let k0 = cfg.fold_ks[0] as usize;
+    let q0 = cfg.queries[0];
+    let coset0 = 1usize << k0;
+    let n_sub = coset0 / 16; // 4 sub-blocks for k0=6, 8 for k0=7
+    let per_slice_f1 = 512usize >> k0;
+    let num_blind = ZkPolyLayout::SUBCUBE_SLICES; // 1,024 slices
+
+    let mut tr = Transcript::new(b"bip32-pq-opt:zk-joint-rank-trial:v3");
+    tr.absorb_bytes(0x01, cfg.name.as_bytes());
+    tr.absorb_bytes(0x02, &(trial as u64).to_le_bytes());
+
+    let alphas_0: Vec<Fp4> = (0..k0).map(|_| tr.challenge_fp4()).collect();
+    let eq_local = build_eq_table(&alphas_0[0..4]);
+    let eq_upper = build_eq_table(&alphas_0[4..k0]);
+    let r_w: Vec<Fp4> = (0..19).map(|_| tr.challenge_fp4()).collect();
+    let eq_rw_lo = build_eq_table(&r_w[0..9]);  // 512
+    let eq_rw_hi = build_eq_table(&r_w[9..19]); // 1,024
+
+    // Sample `q_0` distinct random Round-0 coset query points `y_0[qi] ∈ H_{20}`
+    let w_dom = Fp::two_adic_root(20);
+    let mut y0_exps = Vec::with_capacity(q0);
+    while y0_exps.len() < q0 {
+        let idx = tr.challenge_indices(1, 20)[0];
+        if !y0_exps.contains(&idx) {
+            y0_exps.push(idx);
+        }
+    }
+    let y0_pts: Vec<Fp> = y0_exps.iter().map(|&e| w_dom.pow(e as u64)).collect();
+
+    // =========================================================================
+    // LAYER 1: EXACT `F_p` GAUSSIAN ELIMINATION ON THE `12,288`-DIM `F_p` KERNEL
+    //          (Round-0 orthogonal cosets + R0 folding sumchecks + R0 OOD + SC3 `poly_w(r_w)`)
+    // =========================================================================
+    let (free_cols, kernel_basis) = compute_local_fp_kernel_16(&eq_local);
+
+    // Group the `1,024` slices by their Round-0 `16`-element sub-block `sub = (bs(c) % coset0) / 16`!
+    let mut sub_slices: Vec<Vec<usize>> = vec![Vec::new(); n_sub];
+    for c in 0..num_blind {
+        let bs = ZkPolyLayout::subcube_blind_start_19(c);
+        sub_slices[(bs % coset0) / 16].push(c);
+    }
+    let m_blk = q0 + 4; // select `q_0 + 4` slices per sub-block -> exact column submatrix of `M_1`!
+    let n_blocks = n_sub * 12;
+    let mut sel_slices: Vec<Vec<usize>> = Vec::with_capacity(n_sub);
+    for sub in 0..n_sub {
+        assert!(
+            sub_slices[sub].len() >= m_blk,
+            "Layer-1 sub-block {} has {} slices < q_0+4={}",
+            sub, sub_slices[sub].len(), m_blk
+        );
+        sel_slices.push(sub_slices[sub][..m_blk].to_vec());
+    }
+
+    // Build the `D` dense `F_p` rows across ALL `n_blocks * m_blk` selected kernel variables:
+    //   - `32` rows: Round-0 internal folding sumcheck rounds `t = 0..4` (`(g_t(0), g_t(2))`, 8 `Fp4` = 32 `Fp`)
+    //   - `4 * ood_samples` rows: Round-0 OOD evaluations `f_0(z_ood)` (`z_ood ∈ F_{p^4} \ F_p`)
+    //   - `4` rows: `SC3` multilinear evaluation `poly_w(r_w)`!
+    let total_sel_cols = n_blocks * m_blk;
+    let mut dense_rows: Vec<Vec<Fp>> = Vec::with_capacity(32 + 4 * cfg.ood_samples + 4);
+
+    // 1a. `SC3` `poly_w(r_w)` (`4` `F_p` rows)
+    let mut sc3_rows = vec![vec![Fp::ZERO; total_sel_cols]; 4];
+    for sub in 0..n_sub {
+        for (si, &c) in sel_slices[sub].iter().enumerate() {
+            let bs = ZkPolyLayout::subcube_blind_start_19(c);
+            let hi = eq_rw_hi[c];
+            for k in 0..12 {
+                let col = (sub * 12 + k) * m_blk + si;
+                let mut acc = Fp4::ZERO;
+                for t in 0..16 {
+                    acc += (hi * eq_rw_lo[bs + t]).scale_fp(kernel_basis[k][t]);
+                }
+                for d in 0..4 {
+                    sc3_rows[d][col] = acc.0[d];
+                }
+            }
+        }
+    }
+    dense_rows.extend(sc3_rows);
+
+    // 1b. Round-0 `ood_samples` OOD evaluations (`4 * ood_samples` `F_p` rows)
+    let mut z_oods_0 = Vec::with_capacity(cfg.ood_samples);
+    for _ in 0..cfg.ood_samples {
+        let z = loop {
+            let cand = tr.challenge_fp4();
+            if cand.0[1] != Fp::ZERO || cand.0[2] != Fp::ZERO || cand.0[3] != Fp::ZERO {
+                break cand;
+            }
+        };
+        z_oods_0.push(z);
+        let mut z_pows16 = [Fp4::ONE; 16];
+        for t in 1..16 {
+            z_pows16[t] = z_pows16[t - 1] * z;
+        }
+        // Precompute `z^(16*j)` for `j = 0..32` and `z^(512*c)` for `c = 0..1024`
+        let z16 = z_pows16[15] * z;
+        let mut z_step16 = [Fp4::ONE; 32];
+        for j in 1..32 {
+            z_step16[j] = z_step16[j - 1] * z16;
+        }
+        let z512 = z_step16[31] * z16;
+        let mut z_step512 = vec![Fp4::ONE; num_blind];
+        for c in 1..num_blind {
+            z_step512[c] = z_step512[c - 1] * z512;
+        }
+        let mut ood_rows = vec![vec![Fp::ZERO; total_sel_cols]; 4];
+        for sub in 0..n_sub {
+            for (si, &c) in sel_slices[sub].iter().enumerate() {
+                let bs = ZkPolyLayout::subcube_blind_start_19(c);
+                let z_base = z_step512[c] * z_step16[bs / 16];
+                for k in 0..12 {
+                    let col = (sub * 12 + k) * m_blk + si;
+                    let mut acc = Fp4::ZERO;
+                    for t in 0..16 {
+                        acc += (z_base * z_pows16[t]).scale_fp(kernel_basis[k][t]);
+                    }
+                    for d in 0..4 {
+                        ood_rows[d][col] = acc.0[d];
+                    }
+                }
+            }
+        }
+        dense_rows.extend(ood_rows);
+    }
+
+    // 1c. Round-0 internal folding sumcheck rounds `t = 0..4` (`W_0(x) = eq(r_w, x) + sum_o gamma_0^(o+1) * z_ood_o^x`,
+    //     matching real WHIR!):
+    //     - Rounds `t = 0, 1, 2` (`(g_t(0), g_t(2))`) and round `t = 3` (`g_3(0)`) = `28` `F_p` rows live in Layer 1 (`ker(E)`).
+    //     - Note: on `ker(E)`, `g_3(alpha_3) == 0` identically, so `g_3(2)` is algebraically determined by
+    //       `(g_3(0), g_2(alpha_2), g_3(alpha_3))` where `g_3(alpha_3)` vanishes on `ker(E)` and is verified in Layer 2!
+    let gamma_0 = tr.challenge_fp4();
+    let mut z_p16_all = Vec::with_capacity(z_oods_0.len());
+    let mut z_s16_all = Vec::with_capacity(z_oods_0.len());
+    let mut z_s512_all = Vec::with_capacity(z_oods_0.len());
+    for &zo in &z_oods_0 {
+        let mut p16 = [Fp4::ONE; 16];
+        for t in 1..16 {
+            p16[t] = p16[t - 1] * zo;
+        }
+        let z16 = p16[15] * zo;
+        let mut s16 = [Fp4::ONE; 32];
+        for j in 1..32 {
+            s16[j] = s16[j - 1] * z16;
+        }
+        let z512 = s16[31] * z16;
+        let mut s512 = vec![Fp4::ONE; num_blind];
+        for c in 1..num_blind {
+            s512[c] = s512[c - 1] * z512;
+        }
+        z_p16_all.push(p16);
+        z_s16_all.push(s16);
+        z_s512_all.push(s512);
+    }
+
+    // Track exact linear coefficients for local fold rounds `rd = 0..4` (`28` `F_p` rows: `g_0..g_2 (0,2)` + `g_3(0)`)!
+    let mut sc_r0_rows = vec![vec![Fp::ZERO; total_sel_cols]; 28];
+    let two = Fp4::from_fp(Fp::TWO);
+    for sub in 0..n_sub {
+        for (si, &c) in sel_slices[sub].iter().enumerate() {
+            let bs = ZkPolyLayout::subcube_blind_start_19(c);
+            let hi = eq_rw_hi[c];
+            let mut w_loc = [Fp4::ZERO; 16];
+            for t in 0..16 {
+                w_loc[t] = hi * eq_rw_lo[bs + t];
+            }
+            let mut g_pow = gamma_0;
+            for o in 0..z_oods_0.len() {
+                let z_base = g_pow * z_s512_all[o][c] * z_s16_all[o][bs / 16];
+                for t in 0..16 {
+                    w_loc[t] += z_base * z_p16_all[o][t];
+                }
+                g_pow *= gamma_0;
+            }
+            for k in 0..12 {
+                let col = (sub * 12 + k) * m_blk + si;
+                let mut f_loc = [Fp4::ZERO; 16];
+                for t in 0..16 {
+                    f_loc[t] = Fp4::from_fp(kernel_basis[k][t]);
+                }
+                let mut w_cur = w_loc;
+                let mut cur_len = 16usize;
+                for rd in 0..4 {
+                    let half = cur_len / 2;
+                    let mut g0 = Fp4::ZERO;
+                    let mut g2 = Fp4::ZERO;
+                    for i in 0..half {
+                        let w0 = w_cur[2 * i];
+                        let w1 = w_cur[2 * i + 1];
+                        let w2 = two * w1 - w0;
+                        let f0 = f_loc[2 * i];
+                        let f1 = f_loc[2 * i + 1];
+                        let f2 = two * f1 - f0;
+                        g0 += w0 * f0;
+                        g2 += w2 * f2;
+                    }
+                    for d in 0..4 {
+                        sc_r0_rows[rd * 8 + d][col] = g0.0[d];
+                        if rd < 3 {
+                            sc_r0_rows[rd * 8 + 4 + d][col] = g2.0[d];
+                        }
+                    }
+                    let a = alphas_0[rd];
+                    let oma = Fp4::ONE - a;
+                    for i in 0..half {
+                        w_cur[i] = oma * w_cur[2 * i] + a * w_cur[2 * i + 1];
+                        f_loc[i] = oma * f_loc[2 * i] + a * f_loc[2 * i + 1];
+                    }
+                    cur_len = half;
+                }
+            }
+        }
+    }
+    dense_rows.extend(sc_r0_rows);
+
+    // Exact block-Schur `F_p` Gaussian elimination across ALL `n_blocks * q_0` block-diagonal coset rows
+    // AND all `dense_rows.len()` cross-coupled dense rows simultaneously!
+    let mut schur_cols = Vec::with_capacity(n_blocks * 4);
+    let mut layer1_rank = 0usize;
+    for sub in 0..n_sub {
+        // Build the exact `q_0 × m_blk` Vandermonde block for sub-block `sub` (shared across all `12` free offsets!)
+        let mut blk_exps = Vec::with_capacity(m_blk);
+        for &c in &sel_slices[sub] {
+            let bs = ZkPolyLayout::subcube_blind_start_19(c);
+            blk_exps.push((c * per_slice_f1 + (bs >> k0)) as u64);
+        }
+        let mut v_blk = vec![vec![Fp::ZERO; m_blk]; q0];
+        for qi in 0..q0 {
+            let y = y0_pts[qi];
+            for si in 0..m_blk {
+                v_blk[qi][si] = y.pow(blk_exps[si]);
+            }
+        }
+        // RREF of `v_blk` (`q_0 × m_blk`) over `F_p`
+        let mut blk_pivs = Vec::with_capacity(q0);
+        let mut is_bp = vec![false; m_blk];
+        let mut br = 0usize;
+        for c_i in 0..m_blk {
+            if br == q0 {
+                break;
+            }
+            let Some(pr) = (br..q0).position(|row| v_blk[row][c_i] != Fp::ZERO) else {
+                continue;
+            };
+            v_blk.swap(br, br + pr);
+            let inv_p = v_blk[br][c_i].inv();
+            for cc in c_i..m_blk {
+                v_blk[br][cc] *= inv_p;
+            }
+            for row in 0..q0 {
+                if row != br && v_blk[row][c_i] != Fp::ZERO {
+                    let f = v_blk[row][c_i];
+                    for cc in c_i..m_blk {
+                        let pv = v_blk[br][cc];
+                        v_blk[row][cc] -= f * pv;
+                    }
+                }
+            }
+            blk_pivs.push(c_i);
+            is_bp[c_i] = true;
+            br += 1;
+        }
+        assert_eq!(
+            br, q0,
+            "Layer-1 F_p Vandermonde rank failure on sub-block {} (trial {}): {} < {}",
+            sub, trial, br, q0
+        );
+        layer1_rank += 12 * q0;
+
+        // Eliminate all `q_0` pivot columns of each `(sub, k)` block from EVERY dense row!
+        for k in 0..12 {
+            let _ = free_cols[k]; // explicitly binds free offset `free_cols[k]`
+            let col_base = (sub * 12 + k) * m_blk;
+            for dr in dense_rows.iter_mut() {
+                for (row_i, &pcol) in blk_pivs.iter().enumerate() {
+                    let f = dr[col_base + pcol];
+                    if f != Fp::ZERO {
+                        for cc in 0..m_blk {
+                            dr[col_base + cc] -= f * v_blk[row_i][cc];
+                        }
+                    }
+                }
+            }
+            for cc in 0..m_blk {
+                if !is_bp[cc] {
+                    schur_cols.push(col_base + cc);
+                }
+            }
+        }
+    }
+
+    // Eliminate the reduced `dense_rows` (`44` rows) across the `schur_cols` (`4 * n_blocks >= 192` cols) over `F_p`!
+    let n_dense = dense_rows.len();
+    let n_scols = schur_cols.len();
+    let mut s_mat: Vec<Vec<Fp>> = dense_rows
+        .iter()
+        .map(|dr| schur_cols.iter().map(|&c| dr[c]).collect())
+        .collect();
+    let mut dense_rank = 0usize;
+    for col in 0..n_scols {
+        if dense_rank == n_dense {
+            break;
+        }
+        let Some(pr) = (dense_rank..n_dense).position(|row| s_mat[row][col] != Fp::ZERO) else {
+            continue;
+        };
+        s_mat.swap(dense_rank, dense_rank + pr);
+        let inv_p = s_mat[dense_rank][col].inv();
+        for cc in col..n_scols {
+            s_mat[dense_rank][cc] *= inv_p;
+        }
+        let (top, bot) = s_mat.split_at_mut(dense_rank + 1);
+        let prow = &top[dense_rank];
+        for r in bot.iter_mut() {
+            let f = r[col];
+            if f != Fp::ZERO {
+                for cc in col..n_scols {
+                    r[cc] -= f * prow[cc];
+                }
+            }
+        }
+        dense_rank += 1;
+    }
+    let layer1_total_rows = n_blocks * q0 + n_dense;
+    layer1_rank += dense_rank;
+    assert_eq!(
+        layer1_rank, layer1_total_rows,
+        "Layer-1 F_p kernel Gaussian elimination FAILED for '{}' (trial {}): rank {} < {} rows!",
+        cfg.name, trial, layer1_rank, layer1_total_rows
     );
 
-    // ---- Layer 2: EXACT multi-round joint matrix `M_all ∈ F_{p^4}^{R_all × 1024}` starting at `f_1` ----
+    // =========================================================================
+    // LAYER 2: EXACT MULTI-ROUND `F_{p^4}` GAUSSIAN ELIMINATION ON `f_1` (`1,024` BLIND COLS)
+    //          (Round-0 sub-block consistency + upper R0 sumcheck + SC3 `poly_w(r_w)` +
+    //           Rounds 1..R-1 cosets/sumchecks/OOD + `FinalPoly`!)
+    // =========================================================================
     let n_f1 = 1usize << (19 - k0);
-    let per_slice_f1 = 512usize >> k0; // `>= 2` since `k0 <= 8`
-    let num_blind = ZkPolyLayout::SUBCUBE_SLICES; // 1,024 independent Uniform(F_{p^4}) blinds in `f_1`!
-
-    // Exact linear map `cur_basis[idx]` expressing `f_r[idx]` as a sparse linear combination of the
-    // `1,024` independent `Uniform(F_{p^4})` blinds of `f_1`!
     let mut cur_basis: Vec<Vec<(usize, Fp4)>> = vec![Vec::new(); n_f1];
+    let mut slice_f1_idx = vec![0usize; num_blind];
+    let mut slice_sub = vec![0usize; num_blind];
     for c in 0..num_blind {
         let bs = ZkPolyLayout::subcube_blind_start_19(c);
         let f1_idx = c * per_slice_f1 + (bs >> k0);
-        debug_assert!(cur_basis[f1_idx].is_empty(), "distinct slices must map to distinct f_1 indices!");
+        slice_f1_idx[c] = f1_idx;
+        slice_sub[c] = (bs % coset0) / 16;
+        debug_assert!(cur_basis[f1_idx].is_empty());
         cur_basis[f1_idx].push((c, Fp4::ONE));
     }
 
-    let mut tr = Transcript::new(b"bip32-pq-opt:zk-multiround-joint-rank-audit:v2");
-    tr.absorb_bytes(0x01, cfg.name.as_bytes());
-    let w_dom = Fp::two_adic_root(20);
     let mut rows: Vec<Vec<Fp4>> = Vec::new();
 
-    // 1. All `q_0` Round-0 -> Round-1 consistency evaluations `f_1(y_i)` (`i = 0..q_0`)!
+    // 2a. ALL `n_sub * q_0` quarter-folded Round-0 constraints `g_sub(y_i)` (strictly spanning `f_1(y_i)`!)
     for qi in 0..q0 {
-        let y = w_dom.pow(((qi + 1) * 65537) as u64);
-        let mut row = vec![Fp4::ZERO; num_blind];
-        let mut yp = Fp::ONE;
-        for idx in 0..n_f1 {
-            for &(col, coef) in &cur_basis[idx] {
-                row[col] += coef.scale_fp(yp);
+        let y = y0_pts[qi];
+        for sub in 0..n_sub {
+            let mut row = vec![Fp4::ZERO; num_blind];
+            for &c in &sub_slices[sub] {
+                row[c] = Fp4::from_fp(y.pow(slice_f1_idx[c] as u64));
             }
-            yp *= y;
+            rows.push(row);
         }
-        rows.push(row);
     }
 
-    // 2. Trace EVERY round `r = 1 .. n_rounds` (folding sumchecks, OOD, orthogonal coset openings,
-    //    and `FinalPoly` after the final round) on the SAME shared `1,024` blind columns!
+    // 2b. `g_3(alpha_3)` (closing round 3 -> round 4, covering `g_3(2)` on `im(E)`!) PLUS
+    //     `2 * (k_0 - 4)` upper Round-0 internal folding sumcheck rows (rounds `t = 4..k_0` acting on `g_sub`!)
+    {
+        let n_mid = 1usize << (19 - 4); // `32,768` 16-folded slots
+        let mut mid_w = vec![Fp4::ZERO; n_mid];
+        let mut mid_basis: Vec<Vec<(usize, Fp4)>> = vec![Vec::new(); n_mid];
+        let mut row_g3_alpha = vec![Fp4::ZERO; num_blind];
+        for c in 0..num_blind {
+            let bs = ZkPolyLayout::subcube_blind_start_19(c);
+            let block_base = bs & !(coset0 - 1); // start of the `coset0`-sized Round-0 fold block containing `bs`
+            let m_idx = c * 32 + (bs / 16);
+            // Populate real `mid_w` across ALL `n_sub` quarters of this Round-0 fold block (matching real WHIR!)
+            for sub_q in 0..n_sub {
+                let off_q = block_base + sub_q * 16;
+                let mut w_q = eq_rw_hi[c] * eq_rw_lo[off_q];
+                let mut g_pow = gamma_0;
+                for o in 0..z_oods_0.len() {
+                    w_q += g_pow * z_s512_all[o][c] * z_s16_all[o][off_q / 16];
+                    g_pow *= gamma_0;
+                }
+                mid_w[c * 32 + (off_q / 16)] = w_q;
+            }
+            let inv_up = eq_upper[slice_sub[c]].inv();
+            row_g3_alpha[c] = mid_w[m_idx] * inv_up;
+            mid_basis[m_idx].push((c, inv_up));
+        }
+        rows.push(row_g3_alpha);
+
+        for rd in 4..k0 {
+            let half = mid_basis.len() / 2;
+            let mut row_g0 = vec![Fp4::ZERO; num_blind];
+            let mut row_g2 = vec![Fp4::ZERO; num_blind];
+            for i in 0..half {
+                let w0 = mid_w[2 * i];
+                let w1 = mid_w[2 * i + 1];
+                let w2 = two * w1 - w0;
+                for &(col, coef) in &mid_basis[2 * i] {
+                    row_g0[col] += w0 * coef;
+                    row_g2[col] -= w2 * coef;
+                }
+                for &(col, coef) in &mid_basis[2 * i + 1] {
+                    row_g2[col] += two * w2 * coef;
+                }
+            }
+            rows.push(row_g0);
+            rows.push(row_g2);
+
+            let a = alphas_0[rd];
+            let oma = Fp4::ONE - a;
+            let mut next_basis = Vec::with_capacity(half);
+            let mut next_w = Vec::with_capacity(half);
+            for i in 0..half {
+                next_w.push(oma * mid_w[2 * i] + a * mid_w[2 * i + 1]);
+                let mut merged = Vec::with_capacity(mid_basis[2 * i].len() + mid_basis[2 * i + 1].len());
+                for &(col, coef) in &mid_basis[2 * i] {
+                    merged.push((col, oma * coef));
+                }
+                for &(col, coef) in &mid_basis[2 * i + 1] {
+                    merged.push((col, a * coef));
+                }
+                next_basis.push(merged);
+            }
+            mid_basis = next_basis;
+            mid_w = next_w;
+        }
+    }
+
+    // 2c. `SC3` `poly_w(r_w)` evaluation row restricted to `f_1`'s `1,024` blind columns!
+    {
+        let mut row_sc3 = vec![Fp4::ZERO; num_blind];
+        for c in 0..num_blind {
+            let bs = ZkPolyLayout::subcube_blind_start_19(c);
+            row_sc3[c] = eq_rw_hi[c] * eq_rw_lo[bs] * eq_upper[slice_sub[c]].inv();
+        }
+        rows.push(row_sc3);
+    }
+
+    // 2d. Trace EVERY intermediate & final round `r = 1 .. n_rounds`!
     for r in 1..n_rounds {
         let k_r = cfg.fold_ks[r] as usize;
         let q_r = cfg.queries[r];
@@ -2572,7 +2988,7 @@ pub fn verify_whir_zk_joint_rank(cfg: &WhirConfig) -> (usize, usize) {
         let alphas_r: Vec<Fp4> = (0..k_r).map(|_| tr.challenge_fp4()).collect();
         let mut w_vec: Vec<Fp4> = (0..n_cur).map(|_| tr.challenge_fp4()).collect();
 
-        // 2a. `ood_samples` out-of-domain evaluation rows `f_r(z_ood)` (`z_ood ∈ F_{p^4} \ F_p`)
+        // OOD evaluations `f_r(z_ood)`
         for _ in 0..cfg.ood_samples {
             let z_ood = tr.challenge_fp4();
             let mut row = vec![Fp4::ZERO; num_blind];
@@ -2586,9 +3002,16 @@ pub fn verify_whir_zk_joint_rank(cfg: &WhirConfig) -> (usize, usize) {
             rows.push(row);
         }
 
-        // 2b. `q_r * (K_r - 1)` orthogonal coset sub-polynomial openings beyond `f_{r+1}`
-        for qi in 0..q_r {
-            let y = w_dom.pow((((r * 97 + qi + 1) * 7919) % 1_000_003) as u64);
+        // `q_r * (K_r - 1)` randomized orthogonal coset openings
+        let mut yr_exps = Vec::with_capacity(q_r);
+        while yr_exps.len() < q_r {
+            let idx = tr.challenge_indices(1, 20)[0];
+            if !yr_exps.contains(&idx) {
+                yr_exps.push(idx);
+            }
+        }
+        for &exp in &yr_exps {
+            let y = w_dom.pow(exp as u64);
             let mut y_pows = Vec::with_capacity(n_next);
             let mut cur = Fp::ONE;
             for _ in 0..n_next {
@@ -2607,8 +3030,7 @@ pub fn verify_whir_zk_joint_rank(cfg: &WhirConfig) -> (usize, usize) {
             }
         }
 
-        // 2c. `2 * k_r` WHIR internal folding sumcheck rows `(g_t(0), g_t(2))` AND exact folding of `cur_basis`!
-        let two = Fp4::from_fp(Fp::TWO);
+        // `2 * k_r` WHIR internal folding sumcheck rows + exact basis fold
         for t in 0..k_r {
             let half = cur_basis.len() / 2;
             let mut row_g0 = vec![Fp4::ZERO; num_blind];
@@ -2648,7 +3070,7 @@ pub fn verify_whir_zk_joint_rank(cfg: &WhirConfig) -> (usize, usize) {
         }
     }
 
-    // 3. All `2^{final_vars}` `FinalPoly` coefficients sent in the clear!
+    // 2e. All `2^{final_vars}` `FinalPoly` coefficients sent in the clear!
     for basis_entry in &cur_basis {
         let mut row = vec![Fp4::ZERO; num_blind];
         for &(col, coef) in basis_entry {
@@ -2660,13 +3082,12 @@ pub fn verify_whir_zk_joint_rank(cfg: &WhirConfig) -> (usize, usize) {
     let total_rows = rows.len();
     assert!(
         total_rows <= num_blind,
-        "ZK multi-round audit FAILED for '{}': {} revealed rows > {} blind cols!",
-        cfg.name, total_rows, num_blind
+        "Layer-2 F_{{p^4}} audit FAILED for '{}' (trial {}): {} rows > {} blind cols!",
+        cfg.name, trial, total_rows, num_blind
     );
 
-    // Exact parallel Gaussian elimination over `F_{p^4}` directly on `M_all` (`total_rows × 1024`)!
+    // Exact Gaussian elimination over `F_{p^4}` directly on `M_2` (`total_rows × 1024`)!
     let mut rank = 0usize;
-    let nt = num_threads();
     for col in 0..num_blind {
         if rank == total_rows {
             break;
@@ -2682,29 +3103,11 @@ pub fn verify_whir_zk_joint_rank(cfg: &WhirConfig) -> (usize, usize) {
         }
         let (top, bot) = rows.split_at_mut(rank + 1);
         let piv_row = &top[rank];
-        if bot.len() >= 96 && num_blind - col >= 128 {
-            let chunk = (bot.len() + nt - 1) / nt;
-            thread::scope(|s| {
-                for ch in bot.chunks_mut(chunk) {
-                    s.spawn(move || {
-                        for r in ch.iter_mut() {
-                            let f = r[col];
-                            if f != Fp4::ZERO {
-                                for c in col..num_blind {
-                                    r[c] -= f * piv_row[c];
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-        } else {
-            for r in bot.iter_mut() {
-                let f = r[col];
-                if f != Fp4::ZERO {
-                    for c in col..num_blind {
-                        r[c] -= f * piv_row[c];
-                    }
+        for r in bot.iter_mut() {
+            let f = r[col];
+            if f != Fp4::ZERO {
+                for c in col..num_blind {
+                    r[c] -= f * piv_row[c];
                 }
             }
         }
@@ -2713,8 +3116,53 @@ pub fn verify_whir_zk_joint_rank(cfg: &WhirConfig) -> (usize, usize) {
 
     assert_eq!(
         rank, total_rows,
-        "ZK multi-round joint-rank audit FAILED for '{}' (fold_ks={:?}, queries={:?}, final_vars={}): rank {} < {} rows (out of {} blind cols)!",
-        cfg.name, cfg.fold_ks, cfg.queries, cfg.num_vars - cfg.fold_ks.iter().sum::<u32>(), rank, total_rows, num_blind
+        "Layer-2 F_{{p^4}} joint-rank audit FAILED for '{}' (trial {}, fold_ks={:?}, queries={:?}, final_vars={}): rank {} < {} rows (out of {} blind cols)!",
+        cfg.name, trial, cfg.fold_ks, cfg.queries, cfg.num_vars - cfg.fold_ks.iter().sum::<u32>(), rank, total_rows, num_blind
     );
-    (rank, num_blind)
+    (layer1_rank, rank, num_blind)
+}
+
+/// Exact linear-algebraic **FULL MULTI-ROUND & MULTI-TRIAL** Zero-Knowledge Joint-Rank Verification!
+///
+/// Executes **`ZK_JOINT_RANK_TRIALS = 16` independent randomized query/challenge trials** in parallel
+/// for `cfg` under our structured 3.125% subcube layout at `log_w = 19` (`1,024` slices × `16` pure
+/// OS-CSPRNG `Fp` blinds = `16,384` structured blinds), checking BOTH layers via exact Gaussian elimination:
+///   - **Layer 1 (Exact `F_p` Gaussian elimination on the `12,288`-dim `F_p` kernel orthogonal to `f_1`):**
+///     Round-0 orthogonal coset openings + Round-0 internal folding sumchecks + Round-0 OOD + `SC3` `poly_w(r_w)`.
+///   - **Layer 2 (Exact `F_{p^4}` Gaussian elimination across the `1,024` `f_1` blind columns):**
+///     Round-0 quarter-folded consistency + upper Round-0 sumchecks + `SC3` `poly_w(r_w)` +
+///     ALL intermediate/final orthogonal coset openings + WHIR internal folding sumchecks + OOD + `FinalPoly`.
+pub fn verify_whir_zk_joint_rank(cfg: &WhirConfig) -> (usize, usize) {
+    assert_eq!(cfg.num_vars, 19, "multi-round joint-rank verifier targets log_w = 19 subcube layout");
+    let n_rounds = cfg.fold_ks.len();
+    assert!(n_rounds >= 2, "expected at least 2 WHIR rounds");
+    let k0 = cfg.fold_ks[0] as usize;
+    assert!(
+        (4..=8).contains(&k0),
+        "expected k_0 ∈ 4..=8 so every 16-Fp subcube sits inside one Round-0 fold block"
+    );
+
+    // Structural uniform residue check across all `2^{k_0}` Round-0 coset residues
+    let coset0 = 1usize << k0;
+    let mut residue_counts = vec![0usize; coset0];
+    for c in 0..ZkPolyLayout::SUBCUBE_SLICES {
+        let bs = ZkPolyLayout::subcube_blind_start_19(c);
+        for off in 0..ZkPolyLayout::SUBCUBE_BLIND_LEN {
+            residue_counts[(bs + off) % coset0] += 1;
+        }
+    }
+    let expected_per_res = (ZkPolyLayout::SUBCUBE_SLICES * ZkPolyLayout::SUBCUBE_BLIND_LEN) / coset0;
+    for (u, &cnt) in residue_counts.iter().enumerate() {
+        assert_eq!(cnt, expected_per_res, "Round-0 residue {} uneven blind count", u);
+    }
+
+    // Run all 16 randomized query/challenge trials in parallel across CPU threads!
+    let results: Vec<(usize, usize, usize)> = thread::scope(|s| {
+        let handles: Vec<_> = (0..ZK_JOINT_RANK_TRIALS)
+            .map(|trial| s.spawn(move || verify_whir_zk_joint_rank_single_trial(cfg, trial)))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let (_l1_rank, l2_rank, num_blind) = results[0];
+    (l2_rank, num_blind)
 }

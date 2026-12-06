@@ -18,11 +18,13 @@ jobs:
         run: python3 -m pip install --quiet z3-solver
       - name: Run Z3 SMT bit-vector soundness gate
         run: python3 scripts/z3_check.py
-      - name: Build zero-dependency release binary
-        run: cargo build --release --manifest-path rust/Cargo.toml
-      - name: Run fast E2E benchmark, witness-mutation audit, ZK joint-rank, E2E matrix & fuzz suite
+      - name: Build zero-dependency release binary & run unit tests (zero warnings)
+        run: |
+          RUSTFLAGS="-D warnings" cargo build --release --manifest-path rust/Cargo.toml
+          RUSTFLAGS="-D warnings" cargo test --release --manifest-path rust/Cargo.toml
+      - name: Run fast E2E benchmark, witness-mutation audit, 3x16 L1/L2 ZK joint-rank, E2E matrix & fuzz suite
         run: ./rust/target/release/bip32-pq-opt bench
-      - name: CLI Claim v1/v2 multi-seed/path matrix + ZK unlinkability + panic-free tamper/JSON-spoof/downgrade tests
+      - name: CLI Claim v1/v2 multi-seed/path matrix + Python wire verifier + ZK unlinkability + panic-free tamper/JSON-spoof/downgrade tests
         run: |
           BIN=./rust/target/release/bip32-pq-opt
 
@@ -32,12 +34,12 @@ jobs:
             RC=$?
             set -e
             if [ "$RC" -ne 1 ]; then
-              echo "ERROR: expected clean exit code 1 (no panic), got $RC for: $*"
+              echo "ERROR: expected clean exit code 1 (no panic/traceback), got $RC for: $*"
               echo "$ERR"
               exit 1
             fi
-            if echo "$ERR" | grep -q "panicked at"; then
-              echo "ERROR: unexpected panic detected for: $*"
+            if echo "$ERR" | grep -qE "panicked at|Traceback \(most recent call last\)"; then
+              echo "ERROR: unexpected panic or traceback detected for: $*"
               echo "$ERR"
               exit 1
             fi
@@ -47,11 +49,13 @@ jobs:
           $BIN prove --seed 000102030405060708090a0b0c0d0e0f --path "m/86'/0'/0'/0/0" \
             --profile pq100 --out-proof /tmp/v1.bin --out-claim /tmp/v1.json
           $BIN verify --proof /tmp/v1.bin --claim /tmp/v1.json
+          python3 scripts/verify_wire.py --proof /tmp/v1.bin --claim /tmp/v1.json
 
           # 2. ZK unlinkability: second proof of identical seed must differ in root_w and bytes, and verify!
           $BIN prove --seed 000102030405060708090a0b0c0d0e0f --path "m/86'/0'/0'/0/0" \
             --profile pq100 --out-proof /tmp/v1_b.bin --out-claim /tmp/v1_b.json
           $BIN verify --proof /tmp/v1_b.bin --claim /tmp/v1_b.json
+          python3 scripts/verify_wire.py --proof /tmp/v1_b.bin --claim /tmp/v1_b.json
           python3 -c "a=open('/tmp/v1.bin','rb').read(); b=open('/tmp/v1_b.bin','rb').read(); assert a[:32]!=b[:32] and a!=b"
 
           # 3. 32-byte seed, non-zero hardened coin'/account' & change=1
@@ -59,6 +63,7 @@ jobs:
             --path "m/86'/1'/3'/1/42" --profile pq100 \
             --out-proof /tmp/v32.bin --out-claim /tmp/v32.json
           $BIN verify --proof /tmp/v32.bin --claim /tmp/v32.json
+          python3 scripts/verify_wire.py --proof /tmp/v32.bin --claim /tmp/v32.json
 
           # 4. 64-byte seed, max unhardened index (2^31 - 1) + non-zero account'
           $BIN prove \
@@ -66,6 +71,7 @@ jobs:
             --path "m/86'/0'/7'/0/2147483647" --profile pq100 \
             --out-proof /tmp/v64_hi.bin --out-claim /tmp/v64_hi.json
           $BIN verify --proof /tmp/v64_hi.bin --claim /tmp/v64_hi.json
+          python3 scripts/verify_wire.py --proof /tmp/v64_hi.bin --claim /tmp/v64_hi.json
 
           # 5. 64-byte seed, Claim v2 with BIP-341 sighash spend authorization
           $BIN prove \
@@ -75,13 +81,16 @@ jobs:
             --sighash-type 0 --input-index 0 \
             --out-proof /tmp/v2.bin --out-claim /tmp/v2.json
           $BIN verify --proof /tmp/v2.bin --claim /tmp/v2.json
+          python3 scripts/verify_wire.py --proof /tmp/v2.bin --claim /tmp/v2.json
 
-          # 6. Adversarial proof bit-flip & panic-free malformed/oversized proof/JSON inputs
+          # 6. Adversarial proof bit-flip, trailing bytes & panic-free malformed/oversized proof/JSON inputs
           python3 -c '
           import json
-          b = bytearray(open("/tmp/v2.bin", "rb").read())
+          raw = open("/tmp/v2.bin", "rb").read()
+          b = bytearray(raw)
           b[200] ^= 1
           open("/tmp/v2_bad.bin", "wb").write(b)
+          open("/tmp/v2_trail.bin", "wb").write(raw + b"\x00")
           open("/tmp/empty.bin", "wb").write(b"")
           open("/tmp/huge_ff.bin", "wb").write(b"\xff" * 262144)
           open("/tmp/max_len.bin", "wb").write(b"\xff\xff\xff\xff" * 16)
@@ -94,7 +103,7 @@ jobs:
           assert d["whir_queries"] != orig, "expected non-trivial query downgrade"
           json.dump(d, open("/tmp/v2_down.json", "w"), indent=2)
 
-          # Duplicate key attack must be rejected by RFC-8259 parser
+          # Duplicate key attack must be rejected by RFC-8259 parser & Python wire verifier
           open("/tmp/v2_dup.json", "w").write(src.replace("\n}\n", ",\n  \"whir_queries\": [1, 1, 1]\n}\n"))
 
           # Embedded-key swap attack must be rejected
@@ -102,15 +111,26 @@ jobs:
           d2["security_description"] = "spoof \"taproot_output_key\": \"" + d2["taproot_output_key"] + "\""
           d2["taproot_output_key"] = "00" * 32
           json.dump(d2, open("/tmp/v2_spoof.json", "w"), indent=2)
+
+          # Wrong seed_len shifts R_sc3 mask offset -> must be rejected by both verifiers
+          d3 = json.loads(src)
+          d3["seed_len_bytes"] = 16
+          json.dump(d3, open("/tmp/v2_seedlen.json", "w"), indent=2)
           '
-          expect_clean_reject $BIN verify --proof /tmp/v2_bad.bin --claim /tmp/v2.json
-          expect_clean_reject $BIN verify --proof /tmp/empty.bin --claim /tmp/v2.json
-          expect_clean_reject $BIN verify --proof /tmp/huge_ff.bin --claim /tmp/v2.json
-          expect_clean_reject $BIN verify --proof /tmp/max_len.bin --claim /tmp/v2.json
-          expect_clean_reject $BIN verify --proof /tmp/v2.bin --claim /tmp/bad_json.json
-          expect_clean_reject $BIN verify --proof /tmp/v2.bin --claim /tmp/v2_down.json
-          expect_clean_reject $BIN verify --proof /tmp/v2.bin --claim /tmp/v2_dup.json
-          expect_clean_reject $BIN verify --proof /tmp/v2.bin --claim /tmp/v2_spoof.json
+          expect_both_reject() {
+            expect_clean_reject "$BIN" verify "$@"
+            expect_clean_reject python3 scripts/verify_wire.py "$@"
+          }
+          expect_both_reject --proof /tmp/v2_bad.bin --claim /tmp/v2.json
+          expect_both_reject --proof /tmp/v2_trail.bin --claim /tmp/v2.json
+          expect_both_reject --proof /tmp/empty.bin --claim /tmp/v2.json
+          expect_both_reject --proof /tmp/huge_ff.bin --claim /tmp/v2.json
+          expect_both_reject --proof /tmp/max_len.bin --claim /tmp/v2.json
+          expect_both_reject --proof /tmp/v2.bin --claim /tmp/bad_json.json
+          expect_both_reject --proof /tmp/v2.bin --claim /tmp/v2_down.json
+          expect_both_reject --proof /tmp/v2.bin --claim /tmp/v2_dup.json
+          expect_both_reject --proof /tmp/v2.bin --claim /tmp/v2_spoof.json
+          expect_both_reject --proof /tmp/v2.bin --claim /tmp/v2_seedlen.json
 
   lean4-formal-audit:
     name: Lean 4 Formal Verification & Zero-Sorry Axiom Audit
@@ -132,4 +152,4 @@ jobs:
           fi
           COUNT=$(echo "$OUT" | grep -cE "depends on axioms|does not depend on any axioms")
           echo "PASS: $COUNT theorems verified with standard axioms only!"
-          test "$COUNT" -ge 80
+          test "$COUNT" -ge 82

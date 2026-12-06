@@ -87,6 +87,8 @@ Printed during `./scripts/loop.sh` to guarantee zero `sorryAx` and zero `Lean.of
 #print axioms Bip32PqLean.WhirSoundness.cfs17_round_sum_exact
 #print axioms Bip32PqLean.WhirSoundness.cfs17_round_folding_exact
 #print axioms Bip32PqLean.WhirSoundness.merkle_node_iv_distinct_from_sha256_iv
+#print axioms Bip32PqLean.WhirSoundness.koala_ext4_interactive_soundness_gt_105
+#print axioms Bip32PqLean.WhirSoundness.koala_ext4_ood2_soundness_gt_200
 #print axioms Bip32PqLean.GeneratedCert.frontierPq100Johnson_sound
 #print axioms Bip32PqLean.GeneratedCert.frontierCl128Johnson_sound
 #print axioms Bip32PqLean.GeneratedCert.frontierCl128Capacity_sound

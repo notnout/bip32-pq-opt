@@ -259,16 +259,24 @@ fn evaluate_exact_wire(
         cur_vars -= k;
     }
 
-    // Compact 1+o(1) HVZK-WHIR multi-round joint-rank capacity guard (`log_w >= 18`, 1,024 subcubes):
+    // Compact 3.125% subcube HVZK-WHIR multi-round joint-rank capacity guard (`log_w >= 18`, 1,024 subcubes):
     //   1. `fold_ks[0] ∈ 4..=8` so each 16-Fp subcube stays inside one Round-0 fold block -> 1,024 blind `f_1` coords.
-    //   2. `queries[0] <= 64` so Round-0 Fp Vandermonde margin `>= 2x` holds even at `k_0 = 7` (`128` blinds/residue).
-    //   3. Total `f_1`-and-later revealed Fp4 rows `<= 960` (leaving `>= 64` margin below `1,024` blinded `f_1` coords).
+    //   2. `queries[0] + 4 <= 16384 / 2^{k_0}` so Layer-1 exact Fp kernel Gaussian elimination has >= 4 surplus cols/block.
+    //   3. Total Layer-2 `f_1`-and-later revealed Fp4 rows (including `K_0/16 * q_0` quarter-folded Round-0 rows,
+    //      upper Round-0 sumcheck rounds `2*(k_0 - 4)`, and `SC3` `poly_w(r_w)`) `<= 960` (`>= 64` below `1,024`).
     //   4. Final-round revealed Fp4 rows `<= 7/8 * min(n_last, 1024)` so `f_last` stays strictly surjective.
     if num_vars >= 18 {
-        if fold_ks[0] < 4 || fold_ks[0] > 8 || rounds[0].queries > 64 {
+        if fold_ks[0] < 4 || fold_ks[0] > 8 {
             return None;
         }
-        let mut f1_rows = rounds[0].queries as usize;
+        let r0_per_res = 16384usize >> fold_ks[0];
+        if (rounds[0].queries as usize) + 8 > r0_per_res {
+            return None;
+        }
+        let r0_subblocks = 1usize << (fold_ks[0] - 4);
+        let mut f1_rows = (rounds[0].queries as usize) * r0_subblocks
+            + 2 * (fold_ks[0] as usize - 4)
+            + 1; // +1 for SC3 `poly_w(r_w)`
         for r in 1..n_rounds {
             let k_r = rounds[r].fold_k as usize;
             let q_r = rounds[r].queries as usize;

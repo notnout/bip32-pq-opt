@@ -437,8 +437,8 @@ theorem zk_blinding_capacity_margin :
     `≥ 64` surplus degrees of freedom across Round-0 consistency, all intermediate/final cosets,
     all WHIR internal folding sumchecks, all OOD evaluations, AND `FinalPoly` combined! -/
 theorem zk_joint_rank_blinding_margin :
-    724 + 64 < 1024 ∧
-    786 + 64 < 1024 := by
+    796 + 64 < 1024 ∧
+    874 + 64 < 1024 := by
   decide
 
 /-- Symbolic multi-round joint-rank surplus theorem: for ANY total revealed `f_1`-and-later
@@ -638,6 +638,49 @@ def MERKLE_NODE_IV_WORDS : List Nat :=
 
 theorem merkle_node_iv_distinct_from_sha256_iv :
     MERKLE_NODE_IV_WORDS ≠ SHA256_IV_WORDS := by
+  decide
+
+/-!
+## Composed KoalaBear `F_{p^4}` Interactive Schwartz–Zippel & OOD Soundness Bounds
+
+Machine-checks the exact integer composed field-soundness inequality over `|F_{p^4}| = p^4`
+(`p = 2^31 - 2^24 + 1 = 2,130,706,433`) summing EVERY interactive challenge step in the full
+`log_w = 19` Gruen Spartan-WHIR + 8-layer `LogUp-GKR` protocol (zero hand arithmetic!).
+-/
+
+def koalaP : Nat := 2 ^ 31 - 2 ^ 24 + 1
+
+/-- LogUp rational identity (`L = 224,473`, `T = 85,161`, `40` cyclic blinds) + 6-column RLC `gamma`. -/
+def szLogUpDeg : Nat := (224473 + 85161 + 40) + 6
+
+/-- Gruen `eq`-factored SC1 (`log_c = 16`): `tau_c` (16) + `rho_1` (1) + 16 deg-2 rounds (32). -/
+def szSc1Deg : Nat := 16 + 1 + 16 * 2
+
+/-- Gruen 5-ary / 4-ary `LogUp-GKR` (8 layers): `r_top` (2) + 7 4-ary layers (28 challenges + 56 deg-4 rounds)
+    + bottom 5-ary layer (2 challenges + 16 deg-5 rounds). -/
+def szGkrDeg : Nat := 2 + 7 * 4 + 56 * 4 + 2 + 16 * 5
+
+/-- Batched linear reduction + `SC3` (`log_w = 19`): RLC + `rho_3` (2) + 19 deg-2 rounds (38). -/
+def szSc3Deg : Nat := 2 + 19 * 2
+
+/-- WHIR internal folding sumchecks (`<= 19` deg-2 rounds = 38) + shifting/OOD batching (`<= 64`). -/
+def szWhirInteractiveDeg : Nat := 19 * 2 + 64
+
+/-- Total composed Schwartz–Zippel degree numerator across EVERY interactive challenge step. -/
+def totalInteractiveSzNumerator : Nat :=
+  szLogUpDeg + szSc1Deg + szGkrDeg + szSc3Deg + szWhirInteractiveDeg
+
+/-- **Composed `F_{p^4}` Interactive Field Soundness (`> 105` bits):**
+    `totalInteractiveSzNumerator / p^4 < 2^(-105)` (`2^105 * 310,207 < p^4`), machine-checked in Lean 4! -/
+theorem koala_ext4_interactive_soundness_gt_105 :
+    2 ^ 105 * totalInteractiveSzNumerator < koalaP ^ 4 := by
+  decide
+
+/-- **Two-Sample Out-of-Domain Soundness (`> 200` bits):**
+    for `s = 2` independent OOD samples drawn from `F_{p^4} \ F_p` on a degree `< 2^19` polynomial,
+    `(2^19 / (p^4 - p))^2 < 2^(-200)`, machine-checked directly in Lean 4! -/
+theorem koala_ext4_ood2_soundness_gt_200 :
+    2 ^ 200 * (2 ^ 19) ^ 2 < (koalaP ^ 4 - koalaP) ^ 2 := by
   decide
 
 end Bip32PqLean.WhirSoundness

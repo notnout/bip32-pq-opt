@@ -803,3 +803,34 @@ pub fn run_full_bip86_e2e_benchmark(
         build_ms,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spartan_whir::{logup_gkr_m_top, logup_gkr_n_bot, ZkPolyLayout};
+
+    #[test]
+    fn verify_zk_layout_formula_matches_python_wire_verifier() {
+        let g_table = WindowedGTable8::build();
+        for seed_len in 16usize..=64 {
+            let n_words = (seed_len + 7) / 8;
+            let expected_sc3 = 500_172 + 33 * (n_words - 2);
+            for claim_ver in [1u32, 2u32] {
+                let cs = build_verifier_bip86_circuit_structure(seed_len, claim_ver, &g_table);
+                let lay = ZkPolyLayout::compute(&cs);
+                let n_bot = logup_gkr_n_bot(cs.lookups.len(), lay.t_len);
+                let m_bot = n_bot.trailing_zeros();
+                let m_top = logup_gkr_m_top(m_bot as usize);
+                assert_eq!(lay.log_c, 16);
+                assert_eq!(m_bot, 16);
+                assert_eq!(m_top, 2);
+                assert_eq!(lay.log_w, 19);
+                assert_eq!(
+                    lay.sc3_mask_start, expected_sc3,
+                    "sc3_mask_start drift for seed_len={} v{}",
+                    seed_len, claim_ver
+                );
+            }
+        }
+    }
+}
