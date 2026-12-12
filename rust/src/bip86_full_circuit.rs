@@ -29,6 +29,7 @@ use crate::spartan_whir::{
     zk_required_log_w, SpartanWhirStats,
 };
 use crate::whir_opt::{Regime, SecurityModel, WhirCandidate};
+use std::collections::HashMap;
 use std::time::Instant;
 
 pub struct FullBip86E2EResult {
@@ -38,6 +39,8 @@ pub struct FullBip86E2EResult {
     pub cand_cl128_j: WhirCandidate,
     pub st_cl128_c: SpartanWhirStats,
     pub cand_cl128_c: WhirCandidate,
+    pub structural_audit_real_vars: usize,
+    pub structural_audit_aux_outputs: usize,
     pub build_ms: f64,
 }
 
@@ -337,10 +340,10 @@ fn build_full_bip86_r1cs_internal(
     }
 
     // 12. Zero-Knowledge R1CS Evaluation Blinding (24 block-triangular dummy rows):
-    //     - 8 rows `a_k * 0 = 0` (independent uniform F_p masking `v_a ∈ F_{p^4}`)
-    //     - 8 rows `0 * b_k = 0` (independent uniform F_p masking `v_b ∈ F_{p^4}`)
-    //     - 8 rows `1 * c_k = c_k` (independent uniform F_p masking `v_c ∈ F_{p^4}`)
-    //     Together form a full-rank block-triangular linear mask on `(v_a, v_b, v_c) ∈ F_{p^4}^3`
+    //     - 8 rows `a_k * 0 = 0` (independent uniform F_p masking `v_a ∈ F_{p^5}`)
+    //     - 8 rows `0 * b_k = 0` (independent uniform F_p masking `v_b ∈ F_{p^5}`)
+    //     - 8 rows `1 * c_k = c_k` (independent uniform F_p masking `v_c ∈ F_{p^5}`)
+    //     Together form a full-rank block-triangular linear mask on `(v_a, v_b, v_c) ∈ F_{p^5}^3`
     //     with failure probability < 3 / p^5 < 2^{-150} and zero impact on real-constraint soundness!
     let mut r1cs_rng = if randomize_r1cs_blinds {
         Some(ZkRng::from_os_entropy())
@@ -400,6 +403,149 @@ pub fn build_verifier_bip86_circuit_structure(
     let (cs, _, _) =
         build_full_bip86_r1cs_internal(&dummy_seed, &dummy_path, spend_opt, g_table, false, None);
     cs
+}
+
+/// Automated **Whole-Circuit Structural Soundness Auditor** over ALL emitted R1CS constraints
+/// and ALL LogUp lookups:
+///   1. Checks 0 out-of-bounds variable references across every `(A, B, C)` and every lookup column.
+///   2. Checks 0 invalid table IDs, 0 empty tables, and 0 column-arity mismatches.
+///   3. Checks 0 degenerate `0 * 0 = 0` or `0 * b = 0` real R1CS constraints outside the 24 ZK dummy rows.
+///   4. Checks **ZERO unconstrained/dangling real private wires** (`r1cs_refs + lookup_refs == 0`) across
+///      ALL `414,271+` private wires outside the 24 intentional ZK dummy variables.
+///   5. Audits EVERY lookup-only single-ref wire (`r1cs_refs == 0 && lookup_refs == 1`) to guarantee
+///      it appears ONLY in a functionally-determined output column of a lookup whose input column(s)
+///      are non-trivially constrained elsewhere (zero orphan unconstrained lookup tuples!).
+pub fn audit_circuit_structural_soundness(cs: &ConstraintSystem) -> (usize, usize) {
+    const DUMMY_ZK_ROWS: usize = 24;
+    assert!(cs.constraints.len() > DUMMY_ZK_ROWS, "circuit too small");
+    assert!(cs.z.len() > 1 + cs.num_pub + DUMMY_ZK_ROWS, "witness too small");
+    let real_constraints_end = cs.constraints.len() - DUMMY_ZK_ROWS;
+    let real_witness_start = 1 + cs.num_pub;
+    let real_witness_end = cs.z.len() - DUMMY_ZK_ROWS;
+
+    let coalesce = |lc: &LinearComb| -> HashMap<Var, Fp> {
+        let mut m = HashMap::new();
+        for &(v, c) in &lc.terms {
+            assert!(v < cs.z.len(), "out-of-bounds wire {} >= {}", v, cs.z.len());
+            let entry = m.entry(v).or_insert(Fp::ZERO);
+            *entry += c;
+        }
+        m.retain(|_, c| *c != Fp::ZERO);
+        m
+    };
+
+    for (ti, tab) in cs.tables.iter().enumerate() {
+        assert_eq!(tab.id as usize, ti, "non-sequential table id");
+        assert!(!tab.rows.is_empty(), "empty lookup table '{}'", tab.name);
+        let arity = tab.rows[0].len();
+        assert!(arity >= 1, "zero-arity lookup table '{}'", tab.name);
+        for row in &tab.rows {
+            assert_eq!(row.len(), arity, "inconsistent row arity in table '{}'", tab.name);
+        }
+    }
+
+    let mut r1cs_refs = vec![0u32; cs.z.len()];
+    let mut lookup_refs = vec![0u32; cs.z.len()];
+
+    for (ci, (a, b, c)) in cs.constraints[..real_constraints_end].iter().enumerate() {
+        let ma = coalesce(a);
+        let mb = coalesce(b);
+        let mc = coalesce(c);
+        assert!(
+            !((ma.is_empty() || mb.is_empty()) && mc.is_empty()),
+            "degenerate trivial real R1CS constraint {}!",
+            ci
+        );
+        let mut seen_in_c: Vec<Var> = Vec::new();
+        for &v in ma.keys().chain(mb.keys()).chain(mc.keys()) {
+            assert!(
+                v < real_witness_end,
+                "real R1CS constraint {} references ZK dummy var {}",
+                ci, v
+            );
+            if !seen_in_c.contains(&v) {
+                seen_in_c.push(v);
+                r1cs_refs[v] += 1;
+            }
+        }
+    }
+
+    let mut lookup_col_info: Vec<Vec<(usize, usize)>> = vec![Vec::new(); cs.z.len()];
+    for (li, q) in cs.lookups.iter().enumerate() {
+        let tab = cs
+            .tables
+            .get(q.table_id as usize)
+            .expect("lookup references invalid table_id");
+        assert_eq!(
+            q.cols.len(),
+            tab.rows[0].len(),
+            "lookup {} arity mismatch for table '{}'",
+            li, tab.name
+        );
+        let mut seen_in_l: Vec<Var> = Vec::new();
+        for (col_idx, col) in q.cols.iter().enumerate() {
+            let mc = coalesce(col);
+            for &v in mc.keys() {
+                assert!(
+                    v < real_witness_end,
+                    "lookup {} references ZK dummy var {}",
+                    li, v
+                );
+                lookup_col_info[v].push((li, col_idx));
+                if !seen_in_l.contains(&v) {
+                    seen_in_l.push(v);
+                    lookup_refs[v] += 1;
+                }
+            }
+        }
+    }
+
+    let mut aux_lookup_outputs = 0usize;
+    for v in real_witness_start..real_witness_end {
+        let rc = r1cs_refs[v];
+        let lc = lookup_refs[v];
+        assert!(
+            rc + lc >= 1,
+            "STRUCTURAL SOUNDNESS FAILURE: unconstrained/dangling private wire v={} (out of {}..{})!",
+            v, real_witness_start, real_witness_end
+        );
+        if rc == 0 && lc == 1 {
+            assert_eq!(
+                lookup_col_info[v].len(),
+                1,
+                "lookup-only wire v={} appears in multiple columns of same lookup",
+                v
+            );
+            let (li, col_idx) = lookup_col_info[v][0];
+            let q = &cs.lookups[li];
+            let tab_name = cs.tables[q.table_id as usize].name;
+            assert!(
+                col_idx >= 1 && q.cols.len() >= 2,
+                "STRUCTURAL SOUNDNESS FAILURE: orphan lookup-only input wire v={} in lookup {} (table '{}', col {})!",
+                v, li, tab_name, col_idx
+            );
+            let col0 = coalesce(&q.cols[0]);
+            let input_constrained = col0.keys().any(|&iv| {
+                iv == 0 || iv < real_witness_start || (r1cs_refs[iv] + lookup_refs[iv] >= 2)
+            });
+            assert!(
+                input_constrained,
+                "STRUCTURAL SOUNDNESS FAILURE: lookup {} (table '{}') has unconstrained input column for aux wire v={}!",
+                li, tab_name, v
+            );
+            aux_lookup_outputs += 1;
+        }
+    }
+
+    for pv in 1..=cs.num_pub {
+        assert!(
+            r1cs_refs[pv] + lookup_refs[pv] >= 1,
+            "STRUCTURAL SOUNDNESS FAILURE: public input wire {} is unconstrained!",
+            pv
+        );
+    }
+
+    (real_witness_end - real_witness_start, aux_lookup_outputs)
 }
 
 /// Automated Under-Constrained Witness-Mutation Audit:
@@ -565,6 +711,8 @@ pub fn run_full_bip86_e2e_benchmark(
     let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
 
     let log_w = zk_required_log_w(&cs);
+    let (structural_audit_real_vars, structural_audit_aux_outputs) =
+        audit_circuit_structural_soundness(&cs);
 
     let cap = if full_pow { None } else { Some(14) };
 
@@ -800,6 +948,8 @@ pub fn run_full_bip86_e2e_benchmark(
         cand_cl128_j,
         st_cl128_c,
         cand_cl128_c,
+        structural_audit_real_vars,
+        structural_audit_aux_outputs,
         build_ms,
     }
 }

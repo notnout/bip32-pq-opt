@@ -1,5 +1,5 @@
 //! Real End-to-End WHIR Multilinear Polynomial Commitment Scheme (`ePrint 2024/1586`):
-//! - KoalaBear `F_p` (`p = 2^31 - 2^24 + 1`) + irreducible `F_{p^5} = F_p[X]/(X^4 - 3)`
+//! - KoalaBear `F_p` (`p = 2^31 - 2^24 + 1`) + irreducible `F_{p^5} = F_p[X]/(X^5 + X^2 - 1)`
 //! - Parallel 18-core DIF Bit-Reversed Radix-2 NTT (zero bit-reversal shuffle!)
 //! - 18-core ARMv8 `FEAT_SHA256` Octopus Merged Merkle Trees + PoW Grinding
 //! - Degree-2 compressed sumcheck `(g(0), g(2))` + tight 31-bit/155-bit field packing
@@ -252,11 +252,11 @@ fn commit_fp_multicoset_streaming(
     let leaves_per_coset = sub_len / coset_sz;
     let tw_mont = build_twiddles_mont(sub_log2);
     let mut buf = vec![Fp::ZERO; sub_len];
-    let mut leaf_hashes = vec![[0u8; 32]; total_leaves];
+    let mut nodes = vec![[0u8; 32]; 2 * total_leaves];
 
     for c in 0..num_cosets {
         ntt_dif_fp_coset_into(coeffs, c, &mut buf, &tw_mont);
-        let h_slice = &mut leaf_hashes[c * leaves_per_coset..(c + 1) * leaves_per_coset];
+        let h_slice = &mut nodes[total_leaves + c * leaves_per_coset..total_leaves + (c + 1) * leaves_per_coset];
         let chunk_sz = (leaves_per_coset + n_threads - 1) / n_threads;
         let buf_ref = &buf;
         thread::scope(|s| {
@@ -279,7 +279,7 @@ fn commit_fp_multicoset_streaming(
     }
     drop(buf);
     drop(tw_mont);
-    OctopusMerkleTree::from_leaf_hashes(leaf_hashes, digest_bytes)
+    OctopusMerkleTree::from_nodes_in_place(nodes, digest_bytes)
 }
 
 /// Streaming Multi-Coset Extension-Field (`Fp5`) WHIR Commitment:
@@ -306,11 +306,11 @@ fn commit_fp5_multicoset_streaming(
     let leaves_per_coset = sub_len / coset_sz;
     let tw_mont = build_twiddles_mont(sub_log2);
     let mut buf = vec![Fp5::ZERO; sub_len];
-    let mut leaf_hashes = vec![[0u8; 32]; total_leaves];
+    let mut nodes = vec![[0u8; 32]; 2 * total_leaves];
 
     for c in 0..num_cosets {
         ntt_dif_fp5_coset_into(coeffs, c, &mut buf, &tw_mont);
-        let h_slice = &mut leaf_hashes[c * leaves_per_coset..(c + 1) * leaves_per_coset];
+        let h_slice = &mut nodes[total_leaves + c * leaves_per_coset..total_leaves + (c + 1) * leaves_per_coset];
         let chunk_sz = (leaves_per_coset + n_threads - 1) / n_threads;
         let buf_ref = &buf;
         thread::scope(|s| {
@@ -333,7 +333,7 @@ fn commit_fp5_multicoset_streaming(
     }
     drop(buf);
     drop(tw_mont);
-    OctopusMerkleTree::from_leaf_hashes(leaf_hashes, digest_bytes)
+    OctopusMerkleTree::from_nodes_in_place(nodes, digest_bytes)
 }
 
 /// Parallel on-demand evaluation of ONLY the `<= 30` queried Round-0 `Fp` cosets directly from `coeffs`.

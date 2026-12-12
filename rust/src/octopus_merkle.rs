@@ -104,16 +104,33 @@ pub struct OctopusMerkleTree {
 
 impl OctopusMerkleTree {
     /// Build tree in parallel across 18 Apple M5 Pro cores from pre-hashed leaf digests.
+    #[allow(dead_code)]
     pub fn from_leaf_hashes(leaf_hashes: Vec<[u8; 32]>, digest_bytes: usize) -> Self {
         let n = leaf_hashes.len();
         assert!(n.is_power_of_two() && n >= 1);
-        let height = n.trailing_zeros();
         let mut nodes = vec![[0u8; 32]; 2 * n];
         for (dst, mut src) in nodes[n..2 * n].iter_mut().zip(leaf_hashes.into_iter()) {
             for b in &mut src[digest_bytes..32] {
                 *b = 0;
             }
             *dst = src;
+        }
+        Self::from_nodes_in_place(nodes, digest_bytes)
+    }
+
+    /// Build tree in-place from a pre-allocated `2 * N` buffer whose leaves occupy `nodes[N..2N]`,
+    /// saving a full `N * 32 B` peak RAM allocation and memcpy during streaming commitment!
+    pub fn from_nodes_in_place(mut nodes: Vec<[u8; 32]>, digest_bytes: usize) -> Self {
+        assert!(nodes.len() >= 2 && (nodes.len() % 2 == 0));
+        let n = nodes.len() / 2;
+        assert!(n.is_power_of_two() && n >= 1);
+        let height = n.trailing_zeros();
+        if digest_bytes < 32 {
+            for leaf in &mut nodes[n..2 * n] {
+                for b in &mut leaf[digest_bytes..32] {
+                    *b = 0;
+                }
+            }
         }
 
         let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
