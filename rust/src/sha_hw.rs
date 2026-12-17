@@ -191,7 +191,7 @@ pub fn verify_and_benchmark_hw_sha256() -> f64 {
         let mut st_hw = SHA256_IV;
         sha256_compress(&mut st_ref, &block);
         sha256_compress_fast(&mut st_hw, &block);
-        assert_eq!(st_ref, st_hw, "ARMv8 HW SHA-256 mismatch vs scalar reference!");
+        assert_eq!(st_ref, st_hw, "Hardware SHA-256 mismatch vs scalar reference!");
     }
 
     // 2. Measure real parallel throughput across all available cores (~18M total compressions -> ~20-40ms!)

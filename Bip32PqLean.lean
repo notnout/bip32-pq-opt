@@ -1,8 +1,13 @@
 import Bip32PqLean.FieldSecp256k1
 import Bip32PqLean.KoalaBear
+import Bip32PqLean.Primality
 import Bip32PqLean.SparseBase4
+import Bip32PqLean.ShaBitGkr
 import Bip32PqLean.LogUpGkr
 import Bip32PqLean.Bip86Spec
+import Bip32PqLean.TranscriptFraming
+import Bip32PqLean.HvzkMask
 import Bip32PqLean.WhirSoundness
+import Bip32PqLean.ZeroGapQrom
 import Bip32PqLean.GeneratedCert
 import Bip32PqLean.AxiomCheck

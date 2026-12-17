@@ -10,6 +10,7 @@
 //! MUST exist in the fixed public lookup table `tables[table_id]`.
 
 use crate::koala::Fp;
+use crate::sha_bitgkr::ShaBitGkrSchedule;
 use std::collections::HashMap;
 
 pub type Var = usize;
@@ -112,6 +113,8 @@ pub struct ConstraintSystem {
     pub constraints: Vec<(LinearComb, LinearComb, LinearComb)>,
     pub tables: Vec<LookupTable>,
     pub lookups: Vec<LookupQuery>,
+    /// Optional 3-bit packed SHA-512 / SHA-256 Virtual Bit-GKR schedule (empty for legacy/tiny circuits).
+    pub sha_bitgkr: ShaBitGkrSchedule,
 }
 
 impl ConstraintSystem {
@@ -122,6 +125,7 @@ impl ConstraintSystem {
             constraints: Vec::new(),
             tables: Vec::new(),
             lookups: Vec::new(),
+            sha_bitgkr: ShaBitGkrSchedule::default(),
         }
     }
 
@@ -221,6 +225,11 @@ impl ConstraintSystem {
                     ));
                 }
             }
+        }
+
+        // 3. Check 3-bit SHA Bit-GKR witness invariants if active
+        if self.sha_bitgkr.is_active() {
+            self.sha_bitgkr.check_witness(self)?;
         }
 
         Ok(mults.into_iter().map(Fp::new).collect())

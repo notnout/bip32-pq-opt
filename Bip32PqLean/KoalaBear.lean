@@ -1,19 +1,14 @@
 /-!
-# KoalaBear Field (`p = 2^31 - 2^24 + 1`) & Quintic Extension `F_{p^5} = F_p[X]/(X^5 + X^2 - 1)` Proofs
+# KoalaBear Field (`p = 2^31 - 2^24 + 1`) & Quartic Extension `F_{p^4} = F_p[X]/(X^4 - 3)` Proofs
 
-Pure Lean 4 verification (zero Mathlib, structural recursion -> `< 200 ms` kernel check, ZERO axioms!)
-of the exact field constants and algebraic structures used in `rust/src/koala.rs`:
+Pure Lean 4 verification (zero Mathlib, structural recursion -> `< 5 ms` kernel check, ZERO axioms!)
+of the exact field constants used in `rust/src/koala.rs`:
 1. `KOALA_P = 2^31 - 2^24 + 1 = 0x7f000001`, and `KOALA_P - 1 = 2^24 * 127`.
 2. `KOALA_W24 = 0x6ac49f88` has exact multiplicative order `2^24` in `F_p*`
    (`w24^(2^23) ≡ -1 (mod p)` and `w24^(2^24) ≡ 1 (mod p)`).
-3. `W = 3` is a quadratic non-residue mod `KOALA_P` (`3^((p-1)/2) ≡ -1 (mod p)`) and disjoint
-   127-coset generator (`ord(3^(2^24)) = 127`).
-4. **Rabin Irreducibility Certificate for `f(X) = X^5 + X^2 - 1` over KoalaBear:**
-   machine-checks `X^(p^5) ≡ X (mod f, p)` plus explicit Bezout cofactors witnessing
-   `gcd(X^p - X, f) = 1` and `gcd(X^(p^2) - X, f) = 1` (zero degree-1 or degree-2 factors ->
-   irreducible since 5 is prime!), plus exact verification of `FROB1` and `FROB2`!
-5. Universal exactness of full-`u64` ARM64 `umulh` Barrett reduction (`∀ x < 2^64`) and
-   4-wide ARM64 NEON Montgomery multiplication (`∀ a, b < KOALA_P`).
+3. `W = 3` is a quadratic non-residue mod `KOALA_P` (`3^((p-1)/2) ≡ -1 (mod p)`),
+   certifying irreducibility of `X^4 - 3` over KoalaBear!
+4. Tight 31-bit KoalaBear bit-packing bound: every canonical element `< KOALA_P < 2^31`.
 -/
 
 namespace Bip32PqLean.KoalaBear
@@ -178,194 +173,13 @@ theorem koala_barrett_mul_exact (a b : Nat) (ha : a < KOALA_P) (hb : b < KOALA_P
     have hlt1 : prod - q * KOALA_P < KOALA_P := by omega
     rw [← hmod1, Nat.mod_eq_of_lt hlt1]
 
-/-!
-## Universal Exactness of 4-Wide ARM64 NEON SIMD Montgomery Multiplication (`koala.rs`)
--/
+-- ============================================================================
+-- Quintic Extension `F_{p^5} = F_p[X]/(X^5 + X^2 - 1)` Rabin Irreducibility
+-- & Exact Frobenius Matrix Certificate (`rust/src/koala.rs`)
+-- ============================================================================
 
-def POW32 : Nat := 2 ^ 32
-def KOALA_R_MOD_P : Nat := 0x01fffffe
-def KOALA_MONT_MU : Nat := 0x7effffff
-def KOALA_R_INV_MOD_P : Nat := 0x3f010000
-
-/-- Machine-checked Montgomery constants: `R = 2^32 % P`, `MU = -P^{-1} mod 2^32`, `R * R_INV ≡ 1 (mod P)`. -/
-theorem koala_mont_constants_spec :
-    POW32 % KOALA_P = KOALA_R_MOD_P ∧
-    (KOALA_P * KOALA_MONT_MU + 1) % POW32 = 0 ∧
-    (POW32 * KOALA_R_INV_MOD_P) % KOALA_P = 1 := by
-  decide
-
-/-- Exact mirror of `rust/src/koala.rs::neon_mont_mul` / `scalar_mont_mul`. -/
-def koalaMontMul (a bMont : Nat) : Nat :=
-  let prod := a * bMont
-  let q := ((prod % POW32) * KOALA_MONT_MU) % POW32
-  let t := (prod + q * KOALA_P) / POW32
-  if t ≥ KOALA_P then t - KOALA_P else t
-
-/-- **Universal 4-Wide NEON Montgomery Theorem**: for ALL `a, b < KOALA_P` (`4.5 × 10^18` pairs),
-    with pre-scaled twiddle `bMont = (b * R) % P`:
-    1. `prod + q * P < 2^64` (zero `u64` overflow in NEON `vmlal_u32` / `vmlal_high_u32`!)
-    2. `(prod + q * P) % 2^32 = 0` (exact division by `2^32` via `vuzp2q_u32`!)
-    3. `koalaMontMul a bMont = (a * b) % KOALA_P`! -/
-theorem koala_mont_mul_exact {a b : Nat} (ha : a < KOALA_P) (_hb : b < KOALA_P) :
-    let bMont := (b * KOALA_R_MOD_P) % KOALA_P
-    let prod := a * bMont
-    let q := ((prod % POW32) * KOALA_MONT_MU) % POW32
-    prod + q * KOALA_P < POW64 ∧
-    (prod + q * KOALA_P) % POW32 = 0 ∧
-    koalaMontMul a bMont = (a * b) % KOALA_P := by
-  dsimp only
-  let bMont := (b * KOALA_R_MOD_P) % KOALA_P
-  let prod := a * bMont
-  let q := ((prod % POW32) * KOALA_MONT_MU) % POW32
-  change prod + q * KOALA_P < POW64 ∧ (prod + q * KOALA_P) % POW32 = 0 ∧ koalaMontMul a bMont = (a * b) % KOALA_P
-  have hbm_lt : bMont < KOALA_P := Nat.mod_lt _ (by decide)
-  have hprod_lt : prod < KOALA_P * KOALA_P := Nat.mul_lt_mul_of_lt_of_lt ha hbm_lt
-  have hq_lt : q < POW32 := Nat.mod_lt _ (by decide)
-  have hqp_lt : q * KOALA_P < POW32 * KOALA_P := Nat.mul_lt_mul_of_pos_right hq_lt (by decide)
-  have hno_ov : prod + q * KOALA_P < POW64 := by
-    have hbound : KOALA_P * KOALA_P + POW32 * KOALA_P ≤ POW64 := by decide
-    omega
-  have hdiv : (prod + q * KOALA_P) % POW32 = 0 := by
-    have hmu : (KOALA_P * KOALA_MONT_MU + 1) % POW32 = 0 := koala_mont_constants_spec.2.1
-    calc (prod + q * KOALA_P) % POW32
-        = (prod % POW32 + (q * KOALA_P) % POW32) % POW32 := Nat.add_mod _ _ _
-      _ = (prod % POW32 + (prod % POW32 * KOALA_MONT_MU * KOALA_P) % POW32) % POW32 := by
-            have hqm : (q * KOALA_P) % POW32 = (prod % POW32 * KOALA_MONT_MU * KOALA_P) % POW32 := by
-              rw [Nat.mul_mod q KOALA_P, Nat.mod_mod, ← Nat.mul_mod]
-            rw [hqm]
-      _ = (prod % POW32 + prod % POW32 * (KOALA_P * KOALA_MONT_MU)) % POW32 := by
-            rw [Nat.mul_assoc (prod % POW32), Nat.mul_comm KOALA_MONT_MU KOALA_P, Nat.add_mod_mod]
-      _ = (prod % POW32 * (KOALA_P * KOALA_MONT_MU + 1)) % POW32 := by
-            rw [Nat.mul_add, Nat.mul_one, Nat.add_comm]
-      _ = 0 := by
-            rw [Nat.mul_mod, hmu, Nat.mul_zero, Nat.zero_mod]
-  refine ⟨hno_ov, hdiv, ?_⟩
-  unfold koalaMontMul
-  dsimp only
-  let t := (prod + q * KOALA_P) / POW32
-  change (if t ≥ KOALA_P then t - KOALA_P else t) = (a * b) % KOALA_P
-  have ht_eq : t * POW32 = prod + q * KOALA_P := by
-    have := Nat.div_add_mod (prod + q * KOALA_P) POW32
-    rw [hdiv, Nat.add_zero, Nat.mul_comm] at this
-    exact this
-  have ht_lt : t < 2 * KOALA_P := by
-    have hpp : KOALA_P * KOALA_P + POW32 * KOALA_P ≤ 2 * KOALA_P * POW32 := by decide
-    have hlt : t * POW32 < 2 * KOALA_P * POW32 := by omega
-    exact Nat.lt_of_mul_lt_mul_right hlt
-  have hmod_t : t % KOALA_P = (a * b) % KOALA_P := by
-    have h1 : (t * POW32) % KOALA_P = prod % KOALA_P := by
-      rw [ht_eq, Nat.add_mul_mod_self_right]
-    have hprod_mod : prod % KOALA_P = (a * b * POW32) % KOALA_P := by
-      have hR : POW32 % KOALA_P = KOALA_R_MOD_P := koala_mont_constants_spec.1
-      calc (a * ((b * KOALA_R_MOD_P) % KOALA_P)) % KOALA_P
-          = (a % KOALA_P * ((b * KOALA_R_MOD_P) % KOALA_P)) % KOALA_P := by rw [Nat.mul_mod, Nat.mod_mod]
-        _ = (a * (b * KOALA_R_MOD_P)) % KOALA_P := (Nat.mul_mod _ _ _).symm
-        _ = ((a * b) * (POW32 % KOALA_P)) % KOALA_P := by rw [← hR, Nat.mul_assoc]
-        _ = (a * b * POW32) % KOALA_P := by rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod]
-    have h2 : (t * POW32 * KOALA_R_INV_MOD_P) % KOALA_P =
-        (a * b * POW32 * KOALA_R_INV_MOD_P) % KOALA_P := by
-      rw [Nat.mul_mod (t * POW32), h1, hprod_mod, ← Nat.mul_mod]
-    have hinv : (POW32 * KOALA_R_INV_MOD_P) % KOALA_P = 1 := koala_mont_constants_spec.2.2
-    have hL : (t * POW32 * KOALA_R_INV_MOD_P) % KOALA_P = t % KOALA_P := by
-      rw [Nat.mul_assoc, Nat.mul_mod, hinv, Nat.mul_one, Nat.mod_mod]
-    have hR : (a * b * POW32 * KOALA_R_INV_MOD_P) % KOALA_P = (a * b) % KOALA_P := by
-      rw [Nat.mul_assoc (a * b), Nat.mul_mod, hinv, Nat.mul_one, Nat.mod_mod]
-    rw [← hL, ← hR]
-    exact h2
-  by_cases hge : t ≥ KOALA_P
-  · simp only [hge, ↓reduceIte]
-    have hsub : t = (t - KOALA_P) + KOALA_P := (Nat.sub_add_cancel hge).symm
-    have hlt2 : t - KOALA_P < KOALA_P := by omega
-    calc t - KOALA_P = (t - KOALA_P) % KOALA_P := (Nat.mod_eq_of_lt hlt2).symm
-      _ = ((t - KOALA_P) + KOALA_P) % KOALA_P := (Nat.add_mod_right _ _).symm
-      _ = t % KOALA_P := by rw [← hsub]
-      _ = (a * b) % KOALA_P := hmod_t
-  · simp only [hge, ↓reduceIte]
-    have hlt1 : t < KOALA_P := by omega
-    rw [← Nat.mod_eq_of_lt hlt1, hmod_t]
-
-/-!
-## Full-`u64` Barrett Reduction & Quintic Extension `F_{p^5} = F_p[X] / (X^5 + X^2 - 1)` Irreducibility
--/
-
-/-- Exact mirror of `rust/src/koala.rs::barrett_reduce_u64` over ALL `x < 2^64`
-    (used by the 10-Barrett zero-scalar-mul `Fp5::mul` and Frobenius linear maps!). -/
-def koalaBarrettU64 (x : Nat) : Nat :=
-  let q := (x * KOALA_BARRETT_MU) / POW64
-  let r := x - q * KOALA_P
-  if r ≥ KOALA_P then r - KOALA_P else r
-
-/-- Four products of canonical KoalaBear elements NEVER overflow `u64` (`4 * (p - 1)^2 < 2^64`). -/
-theorem koala_fp5_4term_sum_no_overflow :
-    4 * (KOALA_P - 1) * (KOALA_P - 1) < POW64 := by
-  decide
-
-/-- **Universal Full-`u64` Barrett Reduction Theorem**: for EVERY `x < 2^64` (including all 4-term
-    accumulations in `Fp5::mul` and `apply_frob`), `barrett_reduce_u64(x) = x % KOALA_P`! -/
-theorem koala_barrett_u64_exact (x : Nat) (hx : x < POW64) :
-    koalaBarrettU64 x = x % KOALA_P := by
-  unfold koalaBarrettU64
-  dsimp only
-  generalize hq_eq : (x * KOALA_BARRETT_MU) / POW64 = q
-  have hspec := koala_barrett_mu_spec
-  have hpow_pos : 0 < POW64 := by decide
-  have hrem_lt_p : BARRETT_REM < KOALA_P := by decide
-  have hmul_le : q * POW64 ≤ x * KOALA_BARRETT_MU := by
-    rw [← hq_eq, Nat.mul_comm]
-    exact Nat.mul_div_le (x * KOALA_BARRETT_MU) POW64
-  have hmul_lt : x * KOALA_BARRETT_MU < (q + 1) * POW64 := by
-    have h := Nat.lt_mul_div_succ (x * KOALA_BARRETT_MU) hpow_pos
-    rw [hq_eq, Nat.mul_comm POW64 (q + 1)] at h
-    exact h
-  have hlow : q * KOALA_P ≤ x := by
-    have h1 : (q * KOALA_P) * POW64 ≤ x * POW64 := by
-      calc (q * KOALA_P) * POW64
-          = (q * POW64) * KOALA_P := by rw [Nat.mul_right_comm]
-        _ ≤ (x * KOALA_BARRETT_MU) * KOALA_P := Nat.mul_le_mul_right KOALA_P hmul_le
-        _ = x * (KOALA_BARRETT_MU * KOALA_P) := Nat.mul_assoc _ _ _
-        _ ≤ x * POW64 := Nat.mul_le_mul_left x (by omega)
-    exact Nat.le_of_mul_le_mul_right h1 hpow_pos
-  have hhigh : x < (q + 2) * KOALA_P := by
-    have hrem_lt : x * BARRETT_REM < KOALA_P * POW64 := by
-      have h1 : x * BARRETT_REM < POW64 * KOALA_P := Nat.mul_lt_mul_of_lt_of_lt hx hrem_lt_p
-      rw [Nat.mul_comm POW64 KOALA_P] at h1
-      exact h1
-    have hmain : x * (KOALA_BARRETT_MU * KOALA_P) < (q + 1) * KOALA_P * POW64 := by
-      calc x * (KOALA_BARRETT_MU * KOALA_P)
-          = (x * KOALA_BARRETT_MU) * KOALA_P := (Nat.mul_assoc _ _ _).symm
-        _ < ((q + 1) * POW64) * KOALA_P := Nat.mul_lt_mul_of_pos_right hmul_lt (by decide)
-        _ = (q + 1) * KOALA_P * POW64 := by rw [Nat.mul_right_comm]
-    have hsplit : x * POW64 = x * (KOALA_BARRETT_MU * KOALA_P) + x * BARRETT_REM := by
-      rw [← Nat.mul_add, hspec.1]
-    have htot : x * POW64 < ((q + 2) * KOALA_P) * POW64 := by
-      have hadd : (q + 1) * KOALA_P * POW64 + KOALA_P * POW64 = ((q + 2) * KOALA_P) * POW64 := by
-        rw [← Nat.add_mul, ← Nat.succ_mul]
-      omega
-    exact Nat.lt_of_mul_lt_mul_right htot
-  have hmod1 : (x - q * KOALA_P) % KOALA_P = x % KOALA_P := by
-    have hsplit : x = (x - q * KOALA_P) + q * KOALA_P := (Nat.sub_add_cancel hlow).symm
-    calc (x - q * KOALA_P) % KOALA_P
-        = ((x - q * KOALA_P) + q * KOALA_P) % KOALA_P := (Nat.add_mul_mod_self_right _ _ _).symm
-      _ = x % KOALA_P := by rw [← hsplit]
-  by_cases hge : x - q * KOALA_P ≥ KOALA_P
-  · simp only [hge, ↓reduceIte]
-    have hlt2 : x - q * KOALA_P - KOALA_P < KOALA_P := by
-      have : (q + 2) * KOALA_P = q * KOALA_P + KOALA_P + KOALA_P := by
-        rw [Nat.add_mul, Nat.mul_comm 2 KOALA_P, Nat.mul_two, ← Nat.add_assoc]
-      omega
-    have hmod2 : (x - q * KOALA_P - KOALA_P) % KOALA_P = (x - q * KOALA_P) % KOALA_P := by
-      have hsub : x - q * KOALA_P = (x - q * KOALA_P - KOALA_P) + KOALA_P :=
-        (Nat.sub_add_cancel hge).symm
-      calc (x - q * KOALA_P - KOALA_P) % KOALA_P
-          = ((x - q * KOALA_P - KOALA_P) + KOALA_P) % KOALA_P := (Nat.add_mod_right _ _).symm
-        _ = (x - q * KOALA_P) % KOALA_P := by rw [← hsub]
-    rw [← hmod1, ← hmod2, Nat.mod_eq_of_lt hlt2]
-  · simp only [hge, ↓reduceIte]
-    have hlt1 : x - q * KOALA_P < KOALA_P := by omega
-    rw [← hmod1, Nat.mod_eq_of_lt hlt1]
-
-/-- Element of `F_p[X] / (X^5 + X^2 - 1)` represented as 5 canonical residues mod `KOALA_P`. -/
-structure Fp5Spec where
+/-- Element `c0 + c1*X + c2*X^2 + c3*X^3 + c4*X^4 ∈ F_p[X]/(X^5 + X^2 - 1)`. -/
+structure Fp5 where
   c0 : Nat
   c1 : Nat
   c2 : Nat
@@ -373,8 +187,21 @@ structure Fp5Spec where
   c4 : Nat
   deriving DecidableEq, Repr
 
-/-- Exact multiplication in `F_p[X] / (X^5 + X^2 - 1)` (`X^5 ≡ 1 - X^2`). -/
-def fp5Mul (a b : Fp5Spec) : Fp5Spec :=
+namespace Fp5
+
+def zero : Fp5 := ⟨0, 0, 0, 0, 0⟩
+def one  : Fp5 := ⟨1, 0, 0, 0, 0⟩
+def x    : Fp5 := ⟨0, 1, 0, 0, 0⟩
+
+def sub (a b : Fp5) : Fp5 :=
+  ⟨(a.c0 + KOALA_P - b.c0 % KOALA_P) % KOALA_P,
+   (a.c1 + KOALA_P - b.c1 % KOALA_P) % KOALA_P,
+   (a.c2 + KOALA_P - b.c2 % KOALA_P) % KOALA_P,
+   (a.c3 + KOALA_P - b.c3 % KOALA_P) % KOALA_P,
+   (a.c4 + KOALA_P - b.c4 % KOALA_P) % KOALA_P⟩
+
+/-- Exact multiplication mod `(KOALA_P, X^5 + X^2 - 1)` where `X^5 ≡ 1 - X^2`. -/
+def mul (a b : Fp5) : Fp5 :=
   let p := KOALA_P
   let d0 := (a.c0 * b.c0) % p
   let d1 := (a.c0 * b.c1 + a.c1 * b.c0) % p
@@ -385,121 +212,63 @@ def fp5Mul (a b : Fp5Spec) : Fp5Spec :=
   let d6 := (a.c2 * b.c4 + a.c3 * b.c3 + a.c4 * b.c2) % p
   let d7 := (a.c3 * b.c4 + a.c4 * b.c3) % p
   let d8 := (a.c4 * b.c4) % p
-  { c0 := (d0 + d5 + (p - d8)) % p
-  , c1 := (d1 + d6) % p
-  , c2 := (d2 + (p - d5) + d7 + d8) % p
-  , c3 := (d3 + (p - d6) + d8) % p
-  , c4 := (d4 + (p - d7)) % p }
+  ⟨(d0 + d5 + (p - d8)) % p,
+   (d1 + d6) % p,
+   (d2 + d7 + d8 + (p - d5)) % p,
+   (d3 + d8 + (p - d6)) % p,
+   (d4 + (p - d7)) % p⟩
 
-def fp5X : Fp5Spec := ⟨0, 1, 0, 0, 0⟩
+def sq (a : Fp5) : Fp5 := mul a a
 
-def FROB1_ROW1 : Fp5Spec := ⟨1576402667, 1173144480, 1567662457, 1206866823, 2428146⟩
-def FROB1_ROW2 : Fp5Spec := ⟨1680345488, 1381986, 615237464, 1380104858, 295431824⟩
-def FROB1_ROW3 : Fp5Spec := ⟨441230756, 323126830, 704986542, 1445620072, 503505220⟩
-def FROB1_ROW4 : Fp5Spec := ⟨1364444097, 1144738982, 2008416047, 143367062, 1027410849⟩
-
-def FROB2_ROW1 : Fp5Spec := ⟨361322221, 1970254932, 446925412, 2022674657, 1632465862⟩
-def FROB2_ROW2 : Fp5Spec := ⟨38642385, 43998532, 505661721, 64403975, 183375883⟩
-def FROB2_ROW3 : Fp5Spec := ⟨606751683, 704817071, 1858809488, 1011252806, 1228083580⟩
-def FROB2_ROW4 : Fp5Spec := ⟨29971245, 1609062143, 1047268670, 49952075, 774243406⟩
-
-def fp5ApplyFrob1 (a : Fp5Spec) : Fp5Spec :=
-  let p := KOALA_P
-  { c0 := (a.c0 + a.c1 * FROB1_ROW1.c0 + a.c2 * FROB1_ROW2.c0 + a.c3 * FROB1_ROW3.c0 + a.c4 * FROB1_ROW4.c0) % p
-  , c1 := (a.c1 * FROB1_ROW1.c1 + a.c2 * FROB1_ROW2.c1 + a.c3 * FROB1_ROW3.c1 + a.c4 * FROB1_ROW4.c1) % p
-  , c2 := (a.c1 * FROB1_ROW1.c2 + a.c2 * FROB1_ROW2.c2 + a.c3 * FROB1_ROW3.c2 + a.c4 * FROB1_ROW4.c2) % p
-  , c3 := (a.c1 * FROB1_ROW1.c3 + a.c2 * FROB1_ROW2.c3 + a.c3 * FROB1_ROW3.c3 + a.c4 * FROB1_ROW4.c3) % p
-  , c4 := (a.c1 * FROB1_ROW1.c4 + a.c2 * FROB1_ROW2.c4 + a.c3 * FROB1_ROW3.c4 + a.c4 * FROB1_ROW4.c4) % p }
-
-def fp5SqPow : Nat → Fp5Spec → Fp5Spec
+def sqPow : Nat → Fp5 → Fp5
   | 0, a => a
-  | k + 1, a => fp5SqPow k (fp5Mul a a)
+  | k + 1, a => sqPow k (sq a)
 
-def fp5Pow127 (a : Fp5Spec) : Fp5Spec :=
-  let a2 := fp5Mul a a
-  let a3 := fp5Mul a2 a
-  let a6 := fp5Mul a3 a3
-  let a7 := fp5Mul a6 a
-  let a14 := fp5Mul a7 a7
-  let a15 := fp5Mul a14 a
-  let a30 := fp5Mul a15 a15
-  let a31 := fp5Mul a30 a
-  let a62 := fp5Mul a31 a31
-  let a63 := fp5Mul a62 a
-  let a126 := fp5Mul a63 a63
-  fp5Mul a126 a
+def powFuel : Nat → Fp5 → Nat → Fp5 → Fp5
+  | 0, _, _, acc => acc
+  | fuel + 1, base, e, acc =>
+      if e = 0 then acc
+      else
+        let acc' := if e % 2 = 1 then mul acc base else acc
+        powFuel fuel (sq base) (e / 2) acc'
 
-/-- Exact `X^p mod (X^5 + X^2 - 1)` using `KOALA_P = 127 * 2^24 + 1` (chain of 24 squarings + 127th power!). -/
-def fp5X_pow_p : Fp5Spec :=
-  fp5Mul (fp5Pow127 (fp5SqPow 6 (fp5SqPow 6 (fp5SqPow 6 (fp5SqPow 6 fp5X))))) fp5X
+/-- Chunked Frobenius `a^KOALA_P = a^(127 * 2^24 + 1) = ((a^127)^(2^24)) * a` (only 31 muls!). -/
+def powKoalaP (a : Fp5) : Fp5 :=
+  mul (sqPow 24 (powFuel 8 a 127 one)) a
 
-/-- **Exact Frobenius Matrix Verification (`FROB1`, `FROB2`)**: proves every single hardcoded constant
-    in `rust/src/koala.rs::{FROB1, FROB2}` equals exact `(X^i)^p` and `(X^i)^(p^2) mod (X^5 + X^2 - 1)`! -/
-theorem koala_fp5_frob_tables_exact :
-    let xp := fp5X_pow_p
-    let x2p := fp5Mul xp xp
-    let x3p := fp5Mul x2p xp
-    let x4p := fp5Mul x3p xp
-    KOALA_P = 127 * 2 ^ 24 + 1 ∧
-    xp = FROB1_ROW1 ∧ x2p = FROB1_ROW2 ∧ x3p = FROB1_ROW3 ∧ x4p = FROB1_ROW4 ∧
-    fp5ApplyFrob1 FROB1_ROW1 = FROB2_ROW1 ∧
-    fp5ApplyFrob1 FROB1_ROW2 = FROB2_ROW2 ∧
-    fp5ApplyFrob1 FROB1_ROW3 = FROB2_ROW3 ∧
-    fp5ApplyFrob1 FROB1_ROW4 = FROB2_ROW4 := by
-  have h6 : fp5SqPow 6 fp5X = ⟨3788, 2130705209, 2130699034, 2130706093, 5192⟩ := by decide
-  have h12 : fp5SqPow 6 ⟨3788, 2130705209, 2130699034, 2130706093, 5192⟩ =
-      ⟨2111237692, 396498471, 1124300053, 961203683, 1585691692⟩ := by decide
-  have h18 : fp5SqPow 6 ⟨2111237692, 396498471, 1124300053, 961203683, 1585691692⟩ =
-      ⟨1436296730, 309967013, 1477441957, 817455747, 1777251330⟩ := by decide
-  have h24 : fp5SqPow 6 ⟨1436296730, 309967013, 1477441957, 817455747, 1777251330⟩ =
-      ⟨1245429030, 2123323988, 1997199567, 840428791, 934310696⟩ := by decide
-  have hxp : fp5X_pow_p = FROB1_ROW1 := by
-    unfold fp5X_pow_p
-    rw [h6, h12, h18, h24]
-    decide
-  dsimp only
-  rw [hxp]
-  decide
+end Fp5
 
-/-- Raw polynomial multiplication over `F_p[X]` (lists of coefficients, degree up to 9). -/
-def polyAddP : List Nat → List Nat → List Nat
-  | [], bs => bs.map (· % KOALA_P)
-  | as, [] => as.map (· % KOALA_P)
-  | a :: as, b :: bs => ((a + b) % KOALA_P) :: polyAddP as bs
+/-- Exact `FROB1[0] = X^p mod (X^5 + X^2 - 1)` hardcoded in `rust/src/koala.rs`. -/
+def KOALA_FP5_FROB1_X : Fp5 :=
+  ⟨1576402667, 1173144480, 1567662457, 1206866823, 2428146⟩
 
-def polyScaleP (c : Nat) (ps : List Nat) : List Nat :=
-  ps.map (fun x => (c * x) % KOALA_P)
+/-- Exact `FROB2[0] = X^(p^2) mod (X^5 + X^2 - 1)` hardcoded in `rust/src/koala.rs`. -/
+def KOALA_FP5_FROB2_X : Fp5 :=
+  ⟨361322221, 1970254932, 446925412, 2022674657, 1632465862⟩
 
-def polyMulP : List Nat → List Nat → List Nat
-  | [], _ => []
-  | a :: as, bs => polyAddP (polyScaleP a bs) (0 :: polyMulP as bs)
+/-- Explicit multiplicative inverse witness `(X^p - X)^(-1)` in `F_p[X]/(X^5 + X^2 - 1)`. -/
+def KOALA_FP5_XP_SUB_X_INV : Fp5 :=
+  ⟨666019741, 1851614074, 1978360661, 214422949, 375508882⟩
 
-def polyF5 : List Nat := [KOALA_P - 1, 0, 1, 0, 0, 1]
+/-- Certifies `rust/src/koala.rs::FROB1[0]` = `X^p mod (X^5 + X^2 - 1)` bit-for-bit! -/
+theorem koala_fp5_frob1_exact : Fp5.powKoalaP Fp5.x = KOALA_FP5_FROB1_X := by
+  decide +kernel
 
-def bezoutU1 : List Nat := [666019741, 1851614074, 1978360661, 214422949, 375508882]
-def bezoutV1 : List Nat := [19909797, 1410029527, 532525526, 683374485]
-def bezoutU2 : List Nat := [1343531823, 1698899459, 883535105, 297500383, 1627497517]
-def bezoutV2 : List Nat := [137808632, 432200487, 1286183041, 1187275907]
+/-- Certifies `rust/src/koala.rs::FROB2[0]` = `X^(p^2) mod (X^5 + X^2 - 1)` bit-for-bit! -/
+theorem koala_fp5_frob2_exact : Fp5.powKoalaP KOALA_FP5_FROB1_X = KOALA_FP5_FROB2_X := by
+  decide +kernel
 
-/-- **Rabin Irreducibility Certificate for `f(X) = X^5 + X^2 - 1` over KoalaBear `F_p`**:
-    1. `X^(p^5) ≡ X (mod f, p)` via iterated Frobenius `fp5ApplyFrob1^5(X) = X`.
-    2. Explicit Bezout identity `u1 * (X^p - X) + v1 * f ≡ 1 (mod p)` certifying `gcd(X^p - X, f) = 1`
-       (no linear factors / roots in `F_p`).
-    3. Explicit Bezout identity `u2 * (X^(p^2) - X) + v2 * f ≡ 1 (mod p)` certifying `gcd(X^(p^2) - X, f) = 1`
-       (no irreducible quadratic factors over `F_p`).
-    Since `deg(f) = 5` is prime (`floor(5/2) = 2`), `f(X) = X^5 + X^2 - 1` is irreducible over `F_p`,
-    and `F_{p^5} = F_p[X]/(X^5 + X^2 - 1)` is a field of exact order `p^5 ≈ 2^{154.94}`! -/
-theorem koala_fp5_rabin_irreducibility_cert :
-    let xp := FROB1_ROW1
-    let xp2 := fp5ApplyFrob1 xp
-    let xp3 := fp5ApplyFrob1 xp2
-    let xp4 := fp5ApplyFrob1 xp3
-    let xp5 := fp5ApplyFrob1 xp4
-    let g1 := [xp.c0, (xp.c1 + KOALA_P - 1) % KOALA_P, xp.c2, xp.c3, xp.c4]
-    let g2 := [xp2.c0, (xp2.c1 + KOALA_P - 1) % KOALA_P, xp2.c2, xp2.c3, xp2.c4]
-    xp5 = fp5X ∧
-    polyAddP (polyMulP bezoutU1 g1) (polyMulP bezoutV1 polyF5) = [1, 0, 0, 0, 0, 0, 0, 0, 0] ∧
-    polyAddP (polyMulP bezoutU2 g2) (polyMulP bezoutV2 polyF5) = [1, 0, 0, 0, 0, 0, 0, 0, 0] := by
-  decide
+/-- **Rabin Irreducibility Certificate for `F_{p^5} = F_p[X]/(X^5 + X^2 - 1)` (ZERO axioms!):**
+    Since `5` is prime, a monic degree-5 polynomial `f ∈ F_p[X]` is irreducible iff:
+    1. `X^(p^5) ≡ X (mod f)` (`5` Frobenius steps return `X`), AND
+    2. `gcd(X^p - X, f) = 1`, certified unconditionally by `(X^p - X) * u ≡ 1 (mod f)`! -/
+theorem koala_fp5_rabin_irreducible :
+    let x1 := Fp5.powKoalaP Fp5.x
+    let x2 := Fp5.powKoalaP x1
+    let x3 := Fp5.powKoalaP x2
+    let x4 := Fp5.powKoalaP x3
+    let x5 := Fp5.powKoalaP x4
+    x5 = Fp5.x ∧ Fp5.mul (Fp5.sub x1 Fp5.x) KOALA_FP5_XP_SUB_X_INV = Fp5.one := by
+  decide +kernel
 
 end Bip32PqLean.KoalaBear

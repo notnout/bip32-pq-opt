@@ -5,7 +5,7 @@
 //! SHA-256 CTR-DRBG, generating unbiased KoalaBear `Fp` and `Fp5` blinding values, and
 //! wipes all key/buffer material via `write_volatile` + `SeqCst` fence on `Drop`.
 
-use crate::koala::{Fp, Fp5, KOALA_P};
+use crate::koala::{ExtField, Fp, Fp5, KOALA_P};
 use crate::sha_hw::sha256_compress_fast;
 use std::ptr::write_volatile;
 use std::sync::atomic::{compiler_fence, Ordering};
@@ -38,8 +38,14 @@ pub fn zeroize_fp(buf: &mut [Fp]) {
 /// Securely wipe a slice of KoalaBear `Fp5` elements (CFS17 masks / folded polynomials) using volatile writes.
 #[inline(never)]
 pub fn zeroize_fp5(buf: &mut [Fp5]) {
+    zeroize_ext(buf);
+}
+
+/// Securely wipe a slice of any KoalaBear `ExtField` elements (`Fp5`/`Fp6`/`Fp7`) using volatile writes.
+#[inline(never)]
+pub fn zeroize_ext<E: ExtField>(buf: &mut [E]) {
     for x in buf.iter_mut() {
-        for lane in x.0.iter_mut() {
+        for lane in x.coeffs_mut().iter_mut() {
             unsafe { write_volatile(&mut lane.0, 0u32) };
         }
     }
@@ -193,12 +199,16 @@ impl ZkRng {
     /// Uniformly random KoalaBear `Fp5` element.
     #[inline]
     pub fn next_fp5(&mut self) -> Fp5 {
-        Fp5([
-            self.next_fp(),
-            self.next_fp(),
-            self.next_fp(),
-            self.next_fp(),
-            self.next_fp(),
-        ])
+        self.next_ext()
+    }
+
+    /// Uniformly random KoalaBear `E: ExtField` element (`Fp5`/`Fp6`/`Fp7`).
+    #[inline]
+    pub fn next_ext<E: ExtField>(&mut self) -> E {
+        let mut c = [Fp::ZERO; 7];
+        for lane in c.iter_mut().take(E::DEG) {
+            *lane = self.next_fp();
+        }
+        E::from_coeffs(&c[..E::DEG])
     }
 }

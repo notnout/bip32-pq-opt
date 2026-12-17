@@ -246,6 +246,7 @@ pub fn enforce_u256_nonzero(cs: &mut ConstraintSystem, limbs: &Limbs32) {
 ///   2. `hi_gap = (7 - u[23]) + sum_{i=3}^{22} (2047 - u[i])` (`0 <= hi_gap <= 40,947 << KOALA_P`)
 ///   3. `is_hi_max ∈ {0, 1}`, `hi_gap * inv = 1 - is_hi_max` (proves: if `is_hi_max == 0`, then `u < 2^256 - 2^33 < SECP_P`!)
 ///   4. `u_lo3 + is_hi_max * (977 + 1024*2048^2) < 2^33` checked across ONLY 3 limbs (`u[0], u[1], u[2]`)!
+///
 /// Saves `56` witness vars & `28` lookups per chord vs 32-byte carry chain!
 pub fn enforce_lt_secp_p_11(cs: &mut ConstraintSystem, id_byte: u32, id_u11: u32, u: &Limbs24) {
     // 1. Prove `u[23] <= 7` via ONE linear `T_byte` lookup (`248 + u[23] ∈ [0..255]`!)

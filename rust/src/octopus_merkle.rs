@@ -16,17 +16,17 @@ const SHA256_IV: [u32; 8] = [
 ];
 
 /// Nothing-up-my-sleeve domain-separated IV for 2-to-1 Davies-Meyer internal Merkle nodes:
-/// `MERKLE_NODE_IV = SHA256("bip32-pq-opt:merkle-node:v1")` — strictly distinct from `SHA256_IV`
-/// (machine-checked in `Bip32PqLean.WhirSoundness.merkle_node_iv_distinct_from_sha256_iv`) so
-/// internal 64-byte compressions can NEVER domain-collide with padded leaf hashes or raw SHA-256!
+/// `MERKLE_NODE_IV = SHA256("bip32-pq-opt/WHIR/MerkleNode/IV/v1")` — strictly distinct from
+/// `SHA256_IV` so internal 64-byte compressions can NEVER
+/// domain-collide with padded leaf hashes or raw SHA-256!
 pub const MERKLE_NODE_IV: [u32; 8] = [
-    0xb309d15b, 0xabd0860c, 0x1a8ddf9b, 0x9229ba55,
-    0xc5e0776b, 0xf7ba4501, 0x442f9175, 0x3e72bc13,
+    0x38728d92, 0xcbe8b6a3, 0xd68e0f4d, 0x11a6b3c7,
+    0x1485365c, 0x7efe1c7b, 0xf01b6d9c, 0x2beff81e,
 ];
 
-/// Runtime self-check confirming `MERKLE_NODE_IV == SHA256("bip32-pq-opt:merkle-node:v1")`.
+/// Runtime self-check confirming `MERKLE_NODE_IV == SHA256("bip32-pq-opt/WHIR/MerkleNode/IV/v1")`.
 pub fn verify_merkle_node_iv() {
-    let digest = sha256(b"bip32-pq-opt:merkle-node:v1");
+    let digest = sha256(b"bip32-pq-opt/WHIR/MerkleNode/IV/v1");
     for i in 0..8 {
         let w = u32::from_be_bytes(digest[4 * i..4 * i + 4].try_into().unwrap());
         assert_eq!(w, MERKLE_NODE_IV[i], "MERKLE_NODE_IV mismatch!");
@@ -94,87 +94,94 @@ pub fn hash_node_hw(left: &[u8; 32], right: &[u8; 32], digest_bytes: usize) -> [
     out
 }
 
-/// Complete binary Merkle tree stored heap-style (`nodes[1]` = root, `nodes[N..2N]` = leaves).
+/// Binary Merkle tree supporting ANY `num_leaves >= 1` (both exact power-of-2 and
+/// non-power-of-2 multi-coset domains `C * 2^hc` with deterministic odd-node promotion!).
+/// When `num_leaves` is a power of 2, every node hash and Octopus sibling byte is bit-exact
+/// identical to a complete binary heap tree.
 pub struct OctopusMerkleTree {
     pub height: u32,
     pub num_leaves: usize,
     pub digest_bytes: usize,
-    pub nodes: Vec<[u8; 32]>,
+    /// `layers[0]` = leaf hashes (`len = num_leaves`), `layers[d+1]` = parents (`len = (len_d + 1) / 2`),
+    /// `layers.last()` = `[root]` (`len = 1`).
+    pub layers: Vec<Vec<[u8; 32]>>,
 }
 
 impl OctopusMerkleTree {
-    /// Build tree in parallel across 18 Apple M5 Pro cores from pre-hashed leaf digests.
-    #[allow(dead_code)]
-    pub fn from_leaf_hashes(leaf_hashes: Vec<[u8; 32]>, digest_bytes: usize) -> Self {
+    /// Build tree in parallel across 18 Apple M5 Pro cores from pre-hashed leaf digests (`n >= 1`,
+    /// supports BOTH power-of-2 AND non-power-of-2 multi-coset leaf counts!).
+    pub fn from_leaf_hashes(mut leaf_hashes: Vec<[u8; 32]>, digest_bytes: usize) -> Self {
         let n = leaf_hashes.len();
-        assert!(n.is_power_of_two() && n >= 1);
-        let mut nodes = vec![[0u8; 32]; 2 * n];
-        for (dst, mut src) in nodes[n..2 * n].iter_mut().zip(leaf_hashes.into_iter()) {
-            for b in &mut src[digest_bytes..32] {
-                *b = 0;
-            }
-            *dst = src;
-        }
-        Self::from_nodes_in_place(nodes, digest_bytes)
-    }
-
-    /// Build tree in-place from a pre-allocated `2 * N` buffer whose leaves occupy `nodes[N..2N]`,
-    /// saving a full `N * 32 B` peak RAM allocation and memcpy during streaming commitment!
-    pub fn from_nodes_in_place(mut nodes: Vec<[u8; 32]>, digest_bytes: usize) -> Self {
-        assert!(nodes.len() >= 2 && (nodes.len() % 2 == 0));
-        let n = nodes.len() / 2;
-        assert!(n.is_power_of_two() && n >= 1);
-        let height = n.trailing_zeros();
+        assert!(n >= 1, "merkle tree must have >= 1 leaf");
+        assert!((1..=32).contains(&digest_bytes));
         if digest_bytes < 32 {
-            for leaf in &mut nodes[n..2 * n] {
+            for leaf in &mut leaf_hashes {
                 for b in &mut leaf[digest_bytes..32] {
                     *b = 0;
                 }
             }
         }
-
         let n_threads = thread::available_parallelism().map(|x| x.get()).unwrap_or(8);
-        let mut layer_size = n >> 1;
-        while layer_size >= 1 {
-            // Compute nodes[layer_size .. 2*layer_size] from nodes[2*layer_size .. 4*layer_size]
-            let (parents_all, children) = nodes.split_at_mut(2 * layer_size);
-            let parents = &mut parents_all[layer_size..2 * layer_size];
-            let child_slice = &children[0..2 * layer_size];
+        let mut layers: Vec<Vec<[u8; 32]>> = Vec::with_capacity(32);
+        layers.push(leaf_hashes);
 
-            if layer_size >= 2048 {
-                let chunk_sz = (layer_size + n_threads - 1) / n_threads;
+        while layers.last().unwrap().len() > 1 {
+            let child = layers.last().unwrap();
+            let c_len = child.len();
+            let pairs = c_len / 2;
+            let has_odd = (c_len & 1) == 1;
+            let p_len = pairs + usize::from(has_odd);
+            let mut parents = vec![[0u8; 32]; p_len];
+
+            if pairs >= 2048 {
+                let chunk_sz = (pairs + n_threads - 1) / n_threads;
+                let p_slice = &mut parents[..pairs];
                 thread::scope(|s| {
-                    for (t_idx, p_chunk) in parents.chunks_mut(chunk_sz).enumerate() {
+                    for (t_idx, p_chunk) in p_slice.chunks_mut(chunk_sz).enumerate() {
                         let start = t_idx * chunk_sz;
                         s.spawn(move || {
                             for (off, dst) in p_chunk.iter_mut().enumerate() {
                                 let i = start + off;
-                                *dst = hash_node_hw(&child_slice[2 * i], &child_slice[2 * i + 1], digest_bytes);
+                                *dst = hash_node_hw(&child[2 * i], &child[2 * i + 1], digest_bytes);
                             }
                         });
                     }
                 });
             } else {
-                for i in 0..layer_size {
-                    parents[i] = hash_node_hw(&child_slice[2 * i], &child_slice[2 * i + 1], digest_bytes);
+                for i in 0..pairs {
+                    parents[i] = hash_node_hw(&child[2 * i], &child[2 * i + 1], digest_bytes);
                 }
             }
-            layer_size >>= 1;
+            if has_odd {
+                parents[pairs] = child[c_len - 1];
+            }
+            layers.push(parents);
         }
 
+        let height = (layers.len() - 1) as u32;
         OctopusMerkleTree {
             height,
             num_leaves: n,
             digest_bytes,
-            nodes,
+            layers,
         }
     }
 
+    /// Backwards-compatible power-of-2 builder taking a `2 * N` buffer with leaves at `nodes[N..2N]`.
+    #[allow(dead_code)]
+    pub fn from_nodes_in_place(mut nodes: Vec<[u8; 32]>, digest_bytes: usize) -> Self {
+        assert!(nodes.len() >= 2 && (nodes.len() % 2 == 0));
+        let n = nodes.len() / 2;
+        let leaves = nodes.split_off(n);
+        Self::from_leaf_hashes(leaves, digest_bytes)
+    }
+
     pub fn root(&self) -> [u8; 32] {
-        self.nodes[1]
+        self.layers.last().unwrap()[0]
     }
 
     /// Generate the exact minimal **Octopus Merged Merkle** authentication proof for `indices`.
+    /// Works seamlessly for BOTH power-of-2 and non-power-of-2 multi-coset trees (`C * 2^hc`)!
     /// Returns `(sorted_unique_indices, flat_sibling_bytes, num_siblings)`.
     pub fn open_octopus(&self, indices: &[usize]) -> (Vec<usize>, Vec<u8>, usize) {
         let mut cur: Vec<usize> = indices.to_vec();
@@ -185,49 +192,57 @@ impl OctopusMerkleTree {
         let mut siblings_bytes = Vec::new();
         let mut num_siblings = 0usize;
 
-        // Walk bottom-up from leaf layer (offset = num_leaves) up to root (offset = 1)
-        let mut offset = self.num_leaves;
-        while offset > 1 {
+        for layer in &self.layers[..self.layers.len() - 1] {
+            let layer_len = layer.len();
             let mut next = Vec::with_capacity(cur.len());
             let mut i = 0;
             while i < cur.len() {
                 let idx = cur[i];
                 let sib = idx ^ 1;
-                if i + 1 < cur.len() && cur[i + 1] == sib {
+                if sib >= layer_len {
+                    // Odd last node in this layer -> promoted directly without a sibling!
+                    next.push(idx >> 1);
+                    i += 1;
+                } else if i + 1 < cur.len() && cur[i + 1] == sib {
                     // Both children are already computed from below -> ZERO sibling needed!
                     next.push(idx >> 1);
                     i += 2;
                 } else {
                     // Emit ONLY this missing sibling!
-                    siblings_bytes.extend_from_slice(&self.nodes[offset + sib][0..self.digest_bytes]);
+                    siblings_bytes.extend_from_slice(&layer[sib][0..self.digest_bytes]);
                     num_siblings += 1;
                     next.push(idx >> 1);
                     i += 1;
                 }
             }
             cur = next;
-            offset >>= 1;
         }
 
         (sorted_unique, siblings_bytes, num_siblings)
     }
 }
 
-/// Strict independent verifier for an **Octopus Merged Merkle** proof!
+/// Strict independent verifier for an **Octopus Merged Merkle** proof over ANY `num_leaves >= 1`
+/// (including non-power-of-2 multi-coset domains `C * 2^hc` with deterministic odd-node promotion!).
 /// Returns `Ok(verifier_hash_count)` iff the reconstructed root matches `expected_root`
 /// AND every single byte of `siblings_bytes` is consumed cleanly.
-pub fn verify_octopus(
+pub fn verify_octopus_general(
     expected_root: &[u8; 32],
-    height: u32,
+    num_leaves: usize,
     digest_bytes: usize,
     sorted_unique_indices: &[usize],
     leaf_hashes: &[[u8; 32]],
     siblings_bytes: &[u8],
 ) -> Result<usize, &'static str> {
+    if digest_bytes == 0 || digest_bytes > 32 {
+        return Err("octopus: digest_bytes must be in 1..=32");
+    }
+    if num_leaves == 0 {
+        return Err("octopus: num_leaves must be >= 1");
+    }
     if sorted_unique_indices.is_empty() || sorted_unique_indices.len() != leaf_hashes.len() {
         return Err("octopus: invalid leaf count");
     }
-    let num_leaves = 1usize << height;
     for w in sorted_unique_indices.windows(2) {
         if w[0] >= w[1] {
             return Err("octopus: indices not strictly sorted");
@@ -254,24 +269,34 @@ pub fn verify_octopus(
 
     let mut sib_pos = 0usize;
     let mut hash_count = 0usize;
+    let mut cur_len = num_leaves;
 
-    for _lvl in 0..height {
+    while cur_len > 1 {
         let mut next = Vec::with_capacity(cur.len());
         let mut i = 0;
         while i < cur.len() {
             let (idx, h) = cur[i];
             let sib_idx = idx ^ 1;
+            if sib_idx >= cur_len {
+                // Deterministic promotion of odd tail node (zero hashes, zero sibling bytes!)
+                next.push((idx >> 1, h));
+                i += 1;
+                continue;
+            }
             let (left, right) = if i + 1 < cur.len() && cur[i + 1].0 == sib_idx {
                 let h_sib = cur[i + 1].1;
                 i += 2;
                 if (idx & 1) == 0 { (h, h_sib) } else { (h_sib, h) }
             } else {
-                if sib_pos + digest_bytes > siblings_bytes.len() {
+                let sib_end = sib_pos
+                    .checked_add(digest_bytes)
+                    .ok_or("octopus: sibling offset overflow")?;
+                if sib_end > siblings_bytes.len() {
                     return Err("octopus: truncated siblings");
                 }
                 let mut h_sib = [0u8; 32];
-                h_sib[0..digest_bytes].copy_from_slice(&siblings_bytes[sib_pos..sib_pos + digest_bytes]);
-                sib_pos += digest_bytes;
+                h_sib[0..digest_bytes].copy_from_slice(&siblings_bytes[sib_pos..sib_end]);
+                sib_pos = sib_end;
                 i += 1;
                 if (idx & 1) == 0 { (h, h_sib) } else { (h_sib, h) }
             };
@@ -280,6 +305,7 @@ pub fn verify_octopus(
             next.push((idx >> 1, parent));
         }
         cur = next;
+        cur_len = (cur_len + 1) / 2;
     }
 
     if sib_pos != siblings_bytes.len() {
@@ -288,8 +314,30 @@ pub fn verify_octopus(
     if cur.len() != 1 || cur[0].0 != 0 {
         return Err("octopus: did not converge to root");
     }
-    if &cur[0].1[0..digest_bytes] != &expected_root[0..digest_bytes] {
+    if cur[0].1[0..digest_bytes] != expected_root[0..digest_bytes] {
         return Err("octopus: root mismatch");
     }
     Ok(hash_count)
+}
+
+/// Power-of-2 convenience wrapper around `verify_octopus_general`.
+pub fn verify_octopus(
+    expected_root: &[u8; 32],
+    height: u32,
+    digest_bytes: usize,
+    sorted_unique_indices: &[usize],
+    leaf_hashes: &[[u8; 32]],
+    siblings_bytes: &[u8],
+) -> Result<usize, &'static str> {
+    if height >= usize::BITS {
+        return Err("octopus: height exceeds usize bit width");
+    }
+    verify_octopus_general(
+        expected_root,
+        1usize << height,
+        digest_bytes,
+        sorted_unique_indices,
+        leaf_hashes,
+        siblings_bytes,
+    )
 }

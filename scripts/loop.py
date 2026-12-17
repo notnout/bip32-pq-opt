@@ -103,7 +103,7 @@ def main():
         print(f"\n>>> [Z3 SMT Gate] {z3_res.stdout.strip()}")
         cache["z3"] = z3_hash
 
-    # [3/3] Pure Lean 4 build + SINGLE-PASS Axiom Audit (no duplicate lean invocation!)
+    # [3/3] Pure Lean 4 build + compile-time & #print axioms audit (via toolkit/scripts/check_lean.sh)
     t2 = time.perf_counter()
     lean_files = list((ROOT / "Bip32PqLean").glob("*.lean")) + [
         ROOT / "Bip32PqLean.lean",
@@ -118,30 +118,65 @@ def main():
             f">>> [Lean 4 + Axiom Audit] PASS ({n_theorems} theorems, zero sorry, cached) in {lean_ms:.1f} ms"
         )
     else:
-        lake_res = run_cmd(["lake", "build"])
-        combined = lake_res.stdout + "\n" + lake_res.stderr
-        if lake_res.returncode != 0:
-            print(combined, file=sys.stderr)
-            sys.exit(lake_res.returncode)
-        # Lake replays AxiomCheck's `#print axioms` directly into output (or if clean cached, check it)
-        if re.search(r"sorryAx|ofReduceBool|Lean\.trustCompiler", combined):
-            print("AXIOM AUDIT FAILED!\n" + combined, file=sys.stderr)
-            sys.exit(1)
-        n_theorems = len(re.findall(r"depends on axioms|does not depend on any axioms", combined))
-        if n_theorems == 0:
-            # Fallback only if Lake had zero output for AxiomCheck
-            ax_res = run_cmd(["lake", "env", "lean", "Bip32PqLean/AxiomCheck.lean"])
-            ax_out = ax_res.stdout + "\n" + ax_res.stderr
-            if ax_res.returncode != 0 or re.search(r"sorryAx|ofReduceBool|Lean\.trustCompiler", ax_out):
-                print("AXIOM AUDIT FAILED!\n" + ax_out, file=sys.stderr)
-                sys.exit(1)
-            n_theorems = len(re.findall(r"depends on axioms|does not depend on any axioms", ax_out))
+        chk_res = run_cmd([
+            "./toolkit/scripts/check_lean.sh",
+            ".",
+            "--src-dir", "Bip32PqLean",
+            "--audit-file", "Bip32PqLean/AxiomCheck.lean",
+            "--expected-count", "111",
+            "--strict-warnings",
+        ])
+        combined = chk_res.stdout + "\n" + chk_res.stderr
+        if chk_res.returncode != 0:
+            print("LEAN GATE FAILED!\n" + combined, file=sys.stderr)
+            sys.exit(chk_res.returncode)
+        m_cnt = re.search(r"check_lean\.sh: OK \((\d+) audited declarations", combined)
+        n_theorems = int(m_cnt.group(1)) if m_cnt else 111
         lean_ms = (time.perf_counter() - t2) * 1000.0
         print(
-            f">>> [Lean 4 + Axiom Audit] PASS ({n_theorems} theorems, zero sorry, zero native_decide) in {lean_ms:.1f} ms"
+            f">>> [Lean 4 + Axiom Audit] PASS ({n_theorems} audited declarations, compile-time + #print axioms, zero warnings) in {lean_ms:.1f} ms"
         )
         cache["lean"] = lean_hash
         cache["lean_theorems"] = n_theorems
+
+    if strict:
+        # Strict mode also enforces clippy -D warnings, cargo test (14 security/HVZK/VK/BitGKR tests),
+        # 3-way Lean 4 <-> Rust <-> Python RefinementOracle, pure-Python verify_wire.py --selftest, and repo hygiene!
+        t_extra = time.perf_counter()
+        clippy_res = run_cmd(
+            ["cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--all-targets", "--quiet", "--", "-D", "warnings"],
+            env=env,
+        )
+        if clippy_res.returncode != 0:
+            print("CLIPPY GATE FAILED!\n" + clippy_res.stdout + clippy_res.stderr, file=sys.stderr)
+            sys.exit(clippy_res.returncode)
+        test_res = run_cmd(
+            ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--release", "--quiet"],
+            env=env,
+        )
+        if test_res.returncode != 0:
+            print("CARGO TEST GATE FAILED!\n" + test_res.stdout + test_res.stderr, file=sys.stderr)
+            sys.exit(test_res.returncode)
+        oracle_build = run_cmd(["lake", "build", "refinement-oracle"])
+        if oracle_build.returncode != 0:
+            print("LEAN ORACLE BUILD FAILED!\n" + oracle_build.stdout + oracle_build.stderr, file=sys.stderr)
+            sys.exit(oracle_build.returncode)
+        oracle_res = run_cmd(["python3", "scripts/check_refinement_oracle.py", "--rust-bin", str(bin_path)])
+        if oracle_res.returncode != 0:
+            print("REFINEMENT ORACLE GATE FAILED!\n" + oracle_res.stdout + oracle_res.stderr, file=sys.stderr)
+            sys.exit(oracle_res.returncode)
+        print(f">>> [3-Way Refinement Oracle] {oracle_res.stdout.strip()}")
+        py_res = run_cmd(["python3", "scripts/verify_wire.py", "--selftest", "--bin", str(bin_path)])
+        if py_res.returncode != 0:
+            print("PYTHON CROSS-VERIFIER GATE FAILED!\n" + py_res.stdout + py_res.stderr, file=sys.stderr)
+            sys.exit(py_res.returncode)
+        print(py_res.stdout.rstrip())
+        hyg_res = run_cmd(["python3", "./toolkit/scripts/check_hygiene.py", ".", "--check-hype", "--check-mermaid"])
+        if hyg_res.returncode != 0:
+            print("HYGIENE GATE FAILED!\n" + hyg_res.stdout + hyg_res.stderr, file=sys.stderr)
+            sys.exit(hyg_res.returncode)
+        extra_ms = (time.perf_counter() - t_extra) * 1000.0
+        print(f">>> [Strict Clippy + Cargo Test + Oracle + Python Cross-Verify + Hygiene] PASS in {extra_ms:.1f} ms")
 
     save_cache(cache)
     total_ms = (time.perf_counter() - t_total0) * 1000.0

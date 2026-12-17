@@ -1,30 +1,111 @@
-# `bip32-pq-opt` — Ultra-Compact Zero-Knowledge Post-Quantum Bitcoin Taproot Wallet Rescue STARK
+# `bip32-pq-opt` — Compact Post-Quantum Bitcoin Wallet Rescue zk-STARK
 
-A zero-dependency Rust prover/verifier and pure Lean 4 formal verification suite for **Post-Quantum BIP-32 / BIP-86 Taproot Wallet Rescue (`m/86'/coin'/account'/change/index`)** — proving knowledge of a private BIP-32 seed and BIP-86 derivation path yielding a public 32-byte Taproot output key (plus optional **BIP-341 `sighash` spend authorization**), using a **100% hash-based zero-knowledge STARK** (SHA-256 + KoalaBear WHIR + 4-ary `LogUp-GKR` + CFS17 masked sumchecks, with no elliptic-curve cryptography in the proof system).
+A zero-dependency Rust prover/verifier and Lean 4 formal verification suite for **Post-Quantum BIP-32 Bitcoin Wallet Rescue** — covering **BIP-86 Taproot**, **Legacy Reused-Address lanes (`BIP-44` P2PKH, `BIP-49` P2SH-P2WPKH, `BIP-84` P2WPKH)**, **native same-seed multi-UTXO batching (up to 64+ outputs in one proof without recursion)**, and **opt-in post-ECC-disabled reduced lanes**. It generates a zero-knowledge Scalable Transparent Argument of Knowledge (zk-STARK) proving knowledge of a private BIP-32 seed and derivation path — plus optional **BIP-341 `sighash` spend authorization** — using **no elliptic-curve cryptography inside the proof system** (100% hash-based SHA-256 + 31-bit KoalaBear field arithmetic).
 
-Directly benchmarks against [`roasbeef/bip32-pq-zkp`](https://github.com/roasbeef/bip32-pq-zkp) (RISC Zero zkVM + Metal GPU) on the exact same Full Taproot statement, exact same 72-byte public Claim v1 journal, and exact same BIP-32 / BIP-86 test vectors.
+This project directly targets and benchmarks against [`roasbeef/bip32-pq-zkp`](https://github.com/roasbeef/bip32-pq-zkp) (a RISC Zero zkVM implementation running on an Apple Metal GPU) on the exact same Taproot wallet-rescue statement, the exact same 72-byte public Claim v1 journal, and the exact same BIP-32 / BIP-86 test vectors — and extends it with legacy address recovery, multi-UTXO batching, and post-ECC-disabled reduced statements informed by the Delving Bitcoin Post-Quantum Recovery Framework.
+
+> [!WARNING]
+> **Research prototype — not audited, not for production use.** The soundness and zero-knowledge of the composed protocol rest on written arguments and automated checks, not on a peer-reviewed or machine-checked security proof. Read [Limitations & Open Questions](#limitations--open-questions) before relying on any number in this README.
 
 ---
 
-## Headline Verified Benchmarks (Full Taproot `m/86'/0'/0'/0/0`, True ZK + FULL PoW)
+## Benchmarks (Full BIP-86 Taproot Wallet Rescue)
 
-Measured on Apple Silicon (18-core M5 Pro, `--release` thin LTO, **CPU-only** vs. Metal GPU baseline; **zero external Rust crate dependencies**). Because fresh randomized ZK proofs draw independent Fiat–Shamir query indices, Octopus merged Merkle sibling counts vary by ~`±0.5 KB` per run.
+Measured on Apple Silicon (18-core M5 Pro, `--release` with thin LTO, **CPU-only** vs. the Metal GPU baseline; **zero external Rust crate dependencies**).
 
-| System / Profile | Soundness Model *(KoalaBear $\mathbb{F}_{p^5}$, `~136.7`-bit interactive field soundness)* | **Proof Size** | Size vs. Succinct SOTA | Size vs. Composite | **Prove Time** | **Verify Time** | **Peak RAM** |
+- **Baseline modes (`roasbeef/bip32-pq-zkp`):** *Composite* outputs raw unmerged RISC Zero segment proofs (faster to prove, larger on disk); *Succinct* recursively compresses those segments into a single proof (smaller on disk, slower to prove).
+- **Security terminology:** **QROM** = Quantum Random Oracle Model (attackers may query SHA-256 in quantum superposition); **ROM** = classical Random Oracle Model; **HVZK** = Honest-Verifier Zero-Knowledge (proofs reveal nothing about the private seed or derivation path); **PoW** = Proof-of-Work grinding. Every `bip32-pq-opt` row below includes full HVZK, full PoW grinding, and full sequential hash-chain hardening where applicable.
+
+| System / Profile | Security Model & Assumptions | **Proof Size** | vs. Succinct Baseline | vs. Composite Baseline | **Prove Time** | **Verify Time** | **Cold Verify Peak RAM** |
 | :--- | :--- | ---: | :---: | :---: | ---: | ---: | ---: |
-| [`roasbeef/bip32-pq-zkp`](https://github.com/roasbeef/bip32-pq-zkp) *(Composite, Metal GPU)* | RISC Zero STARK | `1,797,880 B` (`1.71 MB`) | `0.12×` | `1.00×` | `49.32 s` | `100.0 ms` | `11.91 GB` |
-| [`roasbeef/bip32-pq-zkp`](https://github.com/roasbeef/bip32-pq-zkp) *(Succinct, Metal GPU)* | RISC Zero STARK | `222,668 B` (`217.4 KB`) | `1.00×` | `8.07×` | `64.30 s` | `30.0 ms` | `11.93 GB` |
-| **`bip32-pq-opt` (`pq100`, default)** | **100-bit PQ-QROM Johnson + union/slack (`eff=102b`, 256b SHA-256)** | **`47,358 B` (`46.25 KB`)** | **`4.70×` smaller** | **`38.0×` smaller** | **`1.19–1.50 s`** (**`43–54×` faster**) | **`8.36–9.73 ms`** (**`3.1–3.6×` faster**) | **`906 MB`** prove / **`180 MB`** verify |
-| **`bip32-pq-opt` (`cl128`)** | **TRUE 128-bit end-to-end Classical ROM Johnson (`eff=130b`, 256b SHA-256)** | **`52,186 B` (`50.96 KB`)** | **`4.27×` smaller** | **`34.5×` smaller** | **`1.46–1.52 s`** (**`42–44×` faster**) | **`8.42 ms`** (**`3.6×` faster**) | **`1.00 GB`** |
-| **`bip32-pq-opt` (`cap128`)** | **TRUE 128-bit end-to-end Classical ROM Capacity (`eff=130b`, 192b SHA-256)** | **`30,062 B` (`29.36 KB`)** | **`7.41×` smaller** | **`59.8×` smaller** | **`1.32–1.34 s`** (**`48–49×` faster**) | **`8.00 ms`** (**`3.7×` faster**) | **`1.13 GB`** |
+| [`roasbeef/bip32-pq-zkp`](https://github.com/roasbeef/bip32-pq-zkp) *(Composite — raw segment proofs, Metal GPU)* | RISC Zero STARK baseline | `1,797,880 B` (`1.71 MB`) | `0.12×` | `1.00×` | `49.32 s` | `100.0 ms` | `11.91 GB` |
+| [`roasbeef/bip32-pq-zkp`](https://github.com/roasbeef/bip32-pq-zkp) *(Succinct — recursively compressed, Metal GPU)* | RISC Zero STARK baseline | `222,668 B` (`217.4 KB`) | `1.00×` | `8.07×` | `64.30 s` | `30.0 ms` | `11.93 GB` |
+| **`bip32-pq-opt` (`pq100-strict`)** | **Post-quantum (100-bit QROM)**, holds against arbitrary quantum circuit depth, provable Reed–Solomon proximity bounds (Johnson bound), 256-bit SHA-256 | **`65,425 B` (`63.89 KB`)** | **`3.40×` smaller** | **`27.5×` smaller** | **`1.32–1.46 s`** (**`44–49×` faster**) | **`83.9–85.7 ms`** *(+`12.3 ms` key load)* | **`40.7 MB`** *(RSS `42.3 MB`)* |
+| **`bip32-pq-opt` (`nist64`)** | **Post-quantum (100-bit QROM)**, assumes NIST `MAXDEPTH = 2^64` quantum circuit-depth limit, provable Reed–Solomon proximity bounds (Johnson bound), 256-bit SHA-256 | **`51,881 B` (`50.67 KB`)** | **`4.29×` smaller** | **`34.7×` smaller** | **`0.96–2.00 s`** (**`32–67×` faster**) | **`99.8–101.0 ms`** *(+`12.3 ms` key load)* | **`39.3 MB`** *(RSS `40.8 MB`)* |
+| **`bip32-pq-opt` (`pq100`)** | **Post-quantum (100-bit QROM query rounds)**, Grover-adjusted PoW and provable Johnson bound, without sequential hash-chain Fiat–Shamir hardening, 256-bit SHA-256 | **`69,600 B` (`67.97 KB`)** | **`3.20×` smaller** | **`25.8×` smaller** | **`0.27–0.41 s`** (**`156–243×` faster**) | **`16.4–18.3 ms`** *(+`12.9 ms` key load)* | **`39.2 MB`** *(RSS `40.8 MB`)* |
+| **`bip32-pq-opt` (`cl128`)** | **Classical (128-bit ROM)**, provable Reed–Solomon proximity bounds (Johnson bound), 256-bit SHA-256 | **`48,744 B` (`47.60 KB`)** | **`4.57×` smaller** | **`36.9×` smaller** | **`0.34–0.37 s`** (**`172–191×` faster**) | **`16.1–17.2 ms`** (**`1.7–1.9×` faster**) | **`39.3 MB`** *(RSS `40.9 MB`)* |
+| **`bip32-pq-opt` (`cap128`)** | **Classical (128-bit ROM)**, conjectured Reed–Solomon capacity bound, 192-bit truncated SHA-256 | **`30,568 B` (`29.85 KB`)** | **`7.28×` smaller** | **`58.8×` smaller** | **`0.37–0.55 s`** (**`117–173×` faster**) | **`15.7–18.6 ms`** (**`1.6–1.9×` faster**) | **`39.2 MB`** *(RSS `40.8 MB`)* |
 
-> **What is proven end-to-end (every bit constrained & independently verified):**
+For exact quantum memory assumptions, field parameters, and an optional 224-bit truncated-hash CLI variant, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). All sizes in KB use binary kibibytes ($1\text{ KB} = 1{,}024\text{ B}$); because zero-knowledge blinding randomizes Merkle query positions, individual proof sizes vary by roughly $\pm 0.5\text{–}1\text{ KB}$ across runs.
+
+> **What is proven end-to-end for BIP-86 Taproot (every bit constrained and independently verified):**
 > 1. Private `path = [86', coin', account', change, index]` satisfies the BIP-86 shape (`p0 = 86'`, `p1, p2` hardened, `p3 ∈ {0, 1}`, `p4` unhardened).
 > 2. Path commitment `C = SHA256("bip32-pq-zkp:path:v1" || 5_le32 || p0..p4_le32)` matches public `journal[40..72]`.
 > 3. Master key `(k0, c0) = HMAC-SHA512("Bitcoin seed", seed)` with `0 < k0 < n`.
-> 4. 3 hardened + 2 unhardened BIP-32 `CKDpriv` derivations (`22` SHA-512 compressions + `2` SHA-256 compressions + `133` unconditional 11-bit `secp256k1` affine chord additions + 5 mod-$n$ scalar checks).
+> 4. Three hardened and two unhardened BIP-32 `CKDpriv` derivations (`22` SHA-512 compressions with unused final-hop child chain code trimmed, `2` SHA-256 compressions, `133` unconditional `secp256k1` elliptic-curve point additions, and 5 scalar range checks modulo the curve order $n$).
 > 5. BIP-86 Taproot key-path tweak `P_even = normalize_even_y(P5)`, `t = TaggedHash("TapTweak", x(P_even))`, `Q = P_even + t·G`, and `x(Q)` matches public `journal[8..40]`.
-> 6. *(Claim v2)* Optional **BIP-341 `sighash_digest` + `sighash_type` + `input_index`** bound directly into the 112-byte journal and Fiat–Shamir transcript (post-quantum spend authorization with **0 extra proof bytes** and **no Schnorr signature**).
+> 6. *(Claim v2)* Optional **BIP-341 `sighash_digest`, `sighash_type`, and `input_index`** bound directly into a 112-byte public journal and the Fiat–Shamir transcript (post-quantum spend authorization with **0 extra proof bytes** and **no Schnorr signature**). Claim v1 uses the original 72-byte journal without spend binding.
+
+---
+
+## Recovery Lanes, Multi-UTXO Batching & Ecosystem Positioning
+
+All new lanes use a versioned **Claim v3** binary journal and are independently verified in both Rust (`verify`) and pure Python (`scripts/verify_wire.py`) with full PoW grinding, full sequential hash-chain hardening, and full HVZK. Reproduce every row below via `./rust/target/release/bip32-pq-opt bench-lanes --full-pow`.
+
+### 1. Legacy Reused-Address Lanes (`BIP-44` / `BIP-49` / `BIP-84`)
+
+On-chain exposure analysis (`duncan0k/btc-exposure-index`) estimates roughly **4.48M exposed BTC** sit in reused hashed outputs (`P2PKH`, `P2SH-P2WPKH`, `P2WPKH` — ~20× more than Taproot's ~222K BTC), where the public key was already revealed on-chain and no accidental secret remains.
+
+The `bip44`, `bip49`, and `bip84` lanes prove `seed -> compressed pubkey P5` directly for `m/{44,49,84}'/coin'/account'/change/index`, omitting the Taproot `TapTweak` SHA-256 and `t·G` multiplication (~25% less `secp256k1` circuit work: `179,831` private variables and `44,004` lookups vs. `199,222` and `58,545` for BIP-86). Both the Rust and Python verifiers check `Hash160(P5) = RIPEMD160(SHA256(P5))` and the exact `P2PKH` / `P2SH-P2WPKH` / `P2WPKH` script commitment in plaintext:
+
+| Lane (`m/{p}'/0'/0'/0/0`) | Public Output (+ Plaintext Check) | `nist64` Size (Prove / Verify) | `pq100-strict` Size (Prove / Verify) | `cl128` Size (Prove / Verify) |
+| :--- | :--- | ---: | ---: | ---: |
+| `bip86` (Taproot) | `x(Q)` (`32 B`) | `52,457 B` (`1.30 s` / `98.7 ms`) | `65,265 B` (`1.13 s` / `84.7 ms`) | `49,160 B` (`0.24 s` / `15.7 ms`) |
+| `bip44` (`P2PKH`) | `P5` (`33 B`) + `Hash160` + P2PKH script | `51,945 B` (`1.75 s` / `99.8 ms`) | `64,657 B` (`0.94 s` / `81.4 ms`) | `48,008 B` (`0.27 s` / `14.1 ms`) |
+| `bip49` (`P2SH-P2WPKH`) | `P5` (`33 B`) + nested witness script hash | `52,457 B` (`1.64 s` / `100.8 ms`) | `65,585 B` (`1.02 s` / `84.1 ms`) | `48,552 B` (`0.30 s` / `14.5 ms`) |
+| `bip84` (`P2WPKH`) | `P5` (`33 B`) + `Hash160` + P2WPKH script | `52,361 B` (`0.93 s` / `103.8 ms`) | `65,009 B` (`1.15 s` / `81.8 ms`) | `48,584 B` (`0.50 s` / `15.0 ms`) |
+
+### 2. Native Multi-UTXO Same-Seed Batching (No Recursion)
+
+Instead of generating one STARK per UTXO or paying recursive proof overhead, `batch-bip86` and `batch-bip44/49/84` prove **`N` UTXOs derived from the same BIP-32 seed and hardened account** (`m/purpose'/coin'/account'`, supporting arbitrary mixed external `change = 0` and internal `change = 1` leaves) inside a **single WHIR proof**. Precomputing both `change = 0` and `change = 1` HMAC-SHA512 midstates once per account cuts each additional UTXO to **2 SHA-512 compressions**, driving amortized post-quantum proof size down to **`1.12–1.26 KB` per UTXO** (`1,149–1,286 B/UTXO`) at `N = 64`:
+
+| Batch Lane (`N` Mixed-Change UTXOs) | Witness `log_w` | `nist64` Total (**Per UTXO**) | `nist64` Prove / Verify | `pq100-strict` Total (**Per UTXO**) | `pq100-strict` Prove / Verify | `cl128` Total (**Per UTXO**) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| `batch-bip86` (`N = 1`) | `19` | `57,649 B` (`56.30 KB`) | `2.43 s` / `143.6 ms` | `73,256 B` (`71.54 KB`) | `1.81 s` / `90.5 ms` | `55,332 B` (`54.04 KB`) |
+| `batch-bip86` (`N = 4`) | `19` | `58,577 B` (**`14.30 KB/UTXO`**) | `2.02 s` / `160.5 ms` | `73,936 B` (**`18.05 KB/UTXO`**) | `1.81 s` / `109.3 ms` | `55,844 B` (**`13.63 KB/UTXO`**) |
+| `batch-bip86` (`N = 16`) | `20` | `66,632 B` (**`4.07 KB/UTXO`**) | `3.20 s` / `277.1 ms` | `85,237 B` (**`5.20 KB/UTXO`**) | `3.22 s` / `194.4 ms` | `62,849 B` (**`3.84 KB/UTXO`**) |
+| `batch-bip86` (`N = 32`) | `21` | `73,773 B` (**`2.25 KB/UTXO`**) | `6.42 s` / `365.2 ms` | `93,871 B` (**`2.86 KB/UTXO`**) | `5.45 s` / `331.5 ms` | `70,704 B` (**`2.16 KB/UTXO`**) |
+| `batch-bip86` (`N = 64`) | `22` | **`82,305 B` (`1.26 KB/UTXO`)** | `6.60 s` / `473.1 ms` | **`111,168 B` (`1.70 KB/UTXO`)** | `6.32 s` / `527.0 ms` | **`82,077 B` (`1.25 KB/UTXO`)** |
+| `batch-bip84` (`N = 1`) | `18` | `52,561 B` (`51.33 KB`) | `1.43 s` / `105.4 ms` | `65,128 B` (`63.60 KB`) | `1.10 s` / `95.8 ms` | `48,240 B` (`47.11 KB`) |
+| `batch-bip84` (`N = 4`) | `19` | `57,271 B` (**`13.98 KB/UTXO`**) | `2.98 s` / `147.7 ms` | `73,270 B` (**`17.89 KB/UTXO`**) | `2.01 s` / `97.2 ms` | `55,466 B` (**`13.54 KB/UTXO`**) |
+| `batch-bip84` (`N = 16`) | `20` | `65,766 B` (**`4.01 KB/UTXO`**) | `3.31 s` / `227.8 ms` | `84,590 B` (**`5.16 KB/UTXO`**) | `3.52 s` / `149.6 ms` | `62,527 B` (**`3.82 KB/UTXO`**) |
+| `batch-bip84` (`N = 32`) | `21` | `71,741 B` (**`2.19 KB/UTXO`**) | `4.73 s` / `315.4 ms` | `92,321 B` (**`2.82 KB/UTXO`**) | `4.84 s` / `254.0 ms` | `68,544 B` (**`2.09 KB/UTXO`**) |
+| `batch-bip84` (`N = 64`) | `21` | **`73,517 B` (`1.12 KB/UTXO`)** | `5.61 s` / `377.4 ms` | **`94,447 B` (`1.44 KB/UTXO`)** | `4.94 s` / `335.3 ms` | **`70,000 B` (`1.07 KB/UTXO`)** |
+
+### 3. Opt-In Post-ECC-Disabled Reduced Lanes
+
+> **SAFETY WARNING — Post-ECC-Disabled Only:** Reduced lanes (`leaf-scalar`, `hardened-xpriv`, `hardened-xpub`) reveal elliptic-curve key material in the public claim (`k5`, `(k3, c3)`, or `(P3, c3)`). They are **ONLY safe after Bitcoin has disabled legacy ECDSA/Schnorr spending on-chain** (and the hardened-account lanes also link sibling addresses under the same account). All reduced proofs are domain-separated with Claim v3 flag bit `0x08` enforced inside R1CS and are **refused by default** on both `prove` and `verify` (Rust and Python) unless `--allow-post-ecc-reduced` is explicitly passed.
+
+| Reduced Lane (All Prove Full Root `seed -> ...`) | EC Muls in Circuit | `nist64` Size (Prove / Verify) | `pq100-strict` Size (Prove / Verify) | `cl128` Size (Prove / Verify) | Reference Baseline |
+| :--- | :---: | ---: | ---: | ---: | :--- |
+| `leaf-scalar` (`seed -> k5`, no sibling linking) | `2` (`log_w=18`) | `51,580 B` (`0.99 s` / `109.4 ms`) | `64,212 B` (`1.13 s` / `83.3 ms`) | `47,931 B` (`0.35 s` / `13.8 ms`) | Verifier checks `k5·G` + TapTweak in plaintext |
+| `hardened-xpub` (`seed -> P3, c3` at `m/p'/c'/a'`) | `1` (`log_w=17`) | `46,505 B` (`0.84 s` / `112.6 ms`) | `58,321 B` (`0.73 s` / `69.7 ms`) | `43,876 B` (`0.18 s` / `10.9 ms`) | `roasbeef` 1-hop `hardened-xpub`: `222,668 B` (`17.29 s` Metal GPU) |
+| `hardened-xpriv` (`seed -> k3, c3` at `m/p'/c'/a'`) | `0` (`log_w=17`) | `43,207 B` (`1.22 s` / `99.7 ms`) | `55,406 B` (`0.98 s` / `51.5 ms`) | `41,282 B` (`0.23 s` / `4.0 ms`) *(23.9 KB `cap128`)* | `roasbeef` 1-hop `hardened-xpriv`: `222,668 B` (`2.84 s`); `voleith-minikey` 1-hop non-EC: `25–53 KiB` |
+
+### 4. Ecosystem Comparison (Bitcoin Post-Quantum Recovery Landscape)
+
+| Approach / Project | Proof System | Typical Size (1 UTXO) | Scaling to 64 UTXOs | Witness Privacy & Interactivity | Best-Fit Recovery Niche |
+| :--- | :--- | ---: | :--- | :--- | :--- |
+| **`bip32-pq-opt`** *(this repo)* | Dedicated R1CS + Bit-GKR + WHIR STARK | **`50.7–63.9 KB`** full BIP-86/84; **`42.2 KB`** 4-hop `hardened-xpriv` | **Polylogarithmic:** `73.5–82.3 KB` total (**`1.12–1.26 KB/UTXO`**) | Full zero-knowledge, non-interactive (single-block spend) | Era 1 essential-secret recovery without witness disclosure; reused legacy addresses (`4.48M BTC`); multi-UTXO sweeps; DropKick aggregator anti-DoS witness filtering |
+| [`roasbeef/bip32-pq-zkp`](https://github.com/roasbeef/bip32-pq-zkp) | RISC Zero general-purpose zkVM | `217.4 KB` Succinct (`1.71 MB` Composite) | Recursive aggregation (`~217 KB` per merged proof; GPU-heavy) | Full zero-knowledge, non-interactive | General-purpose zkVM reference specification & canonical Claim v1/v2 benchmark |
+| [`BlockstreamResearch/voleith-minikey`](https://github.com/BlockstreamResearch/voleith-minikey) | VOLE-in-the-Head (FAEST-style) | `25–53 KiB` (1-hop non-EC BIP-32 / single-hash P2PKH) | **Linear** in circuit gates (heavy blowup on `secp256k1` scalar muls and multi-hop batches) | Full zero-knowledge, non-interactive | Smallest proofs for pure single-hash preimage / 1-hop non-EC statements (no `secp256k1` inside circuit) |
+| **Commit / Reveal** (`DropKick`, `SHRINC-ray`) | Hash commitment + delayed witness reveal | **`< 1 KB`** on-chain | Linear (`< 1 KB/UTXO`) | **Reveals witness/key material on-chain**; requires interactive multi-block commit-to-reveal delay | Single-use outputs that still hold an unrevealed accidental secret (e.g., unspent Taproot script-tree or single-use `Hash160` preimage) once ECC is disabled |
+
+---
+
+## Limitations & Open Questions
+
+The results above are strong for a prototype, but several aspects are weaker than the headline numbers suggest:
+
+1. **The Lean 4 proofs do not prove the protocol secure.** The `111` theorems machine-check *building blocks*: primality and field irreducibility, gadget arithmetic (no overflow, range and rotation soundness), transcript byte framing, and that each profile's parameters satisfy the published Reed–Solomon proximity and WHIR query bounds. They do **not** prove that the composed R1CS + LogUp-GKR + Bit-GKR + WHIR protocol is sound or zero-knowledge, and they do **not** prove the Rust implementation correct. The 3-way Lean ↔ Rust ↔ Python oracle is differential testing over `1,822` vectors, not refinement proof.
+2. **Zero-knowledge is checked empirically, not proven.** The masking scheme (subcube blinding, cyclic lookup blinds, zero-sum splits) is custom. It is validated by randomized Gaussian-elimination rank audits, which have already caught one real leak (see [Formal Verification](#formal-verification-111111-lean-4-theorems--z3-smt--3-way-differential-testing)). A written HVZK proof does not exist yet.
+3. **Post-quantum profiles rely on our own security arguments.** Fiat–Shamir security in the Quantum Random Oracle Model is subtle. The `pq100-strict` (unbounded-depth) and `nist64` (NIST `MAXDEPTH = 2^64`) claims, and in particular the sequential hash-chain Fiat–Shamir hardening that shrinks proofs under depth-bounded quantum adversaries, have not been independently reviewed. Treat them as conjectural until they are.
+4. **The baseline comparison is not like-for-like.** [`roasbeef/bip32-pq-zkp`](https://github.com/roasbeef/bip32-pq-zkp) is an unoptimized general-purpose zkVM prototype; a dedicated circuit beating a zkVM by `~4×` in size is expected. Hardware (18-core CPU vs. Metal GPU) and security parameters are not matched bit-for-bit. A fair state-of-the-art comparison would need dedicated SHA-512 / `secp256k1` circuits on Plonky3, Binius, Stwo, or Expander, which has not been done.
+5. **Verification is far heavier than a signature.** A single-UTXO proof takes `~85–100 ms` to verify (post-quantum profiles) and needs a `~28 MB` precomputed verifier key — roughly three orders of magnitude more than a Schnorr check. A 64-UTXO batch takes `~470–530 ms` (`~7–8 ms` per UTXO). Each lane and each batch size `N` is a different circuit with its own verifier key, so a consensus deployment would have to fix a small set of supported shapes.
+6. **Batching only helps one owner.** The `~1.1–1.3 KB/UTXO` figure applies only when all `N` outputs derive from the same seed and hardened account. Unrelated users cannot share a proof without recursion or aggregation, which this repo does not implement.
+7. **Reduced lanes are not a clear win.** `hardened-xpriv` / `hardened-xpub` (`41–58 KB`) prove three hardened hops from the seed, but are in the same size range as `voleith-minikey`'s single-hop proofs (`25–53 KiB`), and they reveal key material that is only safe after ECC spending is disabled.
+8. **Everything is hand-rolled and unaudited.** Zero external dependencies means custom SHA-2, RIPEMD-160, field arithmetic, Merkle trees, transcript, and RNG. This aids reproducibility but enlarges the attack surface; no third-party audit has been performed.
+9. **Recovery coverage is inherently partial.** Proofs require the original BIP-32 seed (an essential secret). Coins from non-BIP-32 wallets, imported raw keys, or pre-2012 P2PK outputs cannot be recovered this way, and outputs below a leaked account `xpub` are protected only by the hardened hops above it.
 
 ---
 
@@ -36,27 +117,31 @@ Measured on Apple Silicon (18-core M5 Pro, `--release` thin LTO, **CPU-only** vs
 cargo build --release --manifest-path rust/Cargo.toml
 ```
 
-### 2. Prove & Independently Verify — Claim v1 (`roasbeef` Canonical Vector)
+### 2. Prove & Independently Verify — Claim v1 with a Precomputed Verifier Key (`vk.bin`)
 
 ```bash
-# Generate a FULL-PoW True-ZK 100-bit PQ-QROM proof (~46 KB in ~1.2-1.5 s, 906 MB RAM):
+# Optional: precompute a compact verifier key (`vk.bin`, 28.3 MB, SHA-256 authenticated):
+./rust/target/release/bip32-pq-opt vk-export --seed-len 16 --claim-version 1 --out-vk vk_s16_v1.bin
+
+# Generate a post-quantum proof (for example, `nist64` at ~50.7 KB or `pq100-strict` at ~63.9 KB):
 ./rust/target/release/bip32-pq-opt prove \
   --seed 000102030405060708090a0b0c0d0e0f \
   --path "m/86'/0'/0'/0/0" \
-  --profile pq100 \
+  --profile nist64 \
   --out-proof proof.bin \
   --out-claim claim.json
 
-# Independently verify using ONLY public proof.bin & claim.json (~8-9 ms, never touches seed/path!):
+# Independently verify in Rust (~39-41 MB peak RAM, ~12 ms key load; never reads the seed or path):
 ./rust/target/release/bip32-pq-opt verify \
   --proof proof.bin \
-  --claim claim.json
+  --claim claim.json \
+  --vk vk_s16_v1.bin
 
-# Optional: cross-verify wire format, Fiat-Shamir transcript, Gruen SC1/LogUp-GKR & full WHIR
-# opening in pure zero-dependency Python 3 stdlib (~60-90 ms, no Rust code involved!):
+# Or cross-verify independently using only the Python 3 standard library:
 python3 scripts/verify_wire.py \
   --proof proof.bin \
-  --claim claim.json
+  --claim claim.json \
+  --vk vk_s16_v1.bin
 ```
 
 ### 3. Prove & Verify — Claim v2 (64-Byte BIP-39 Seed + BIP-341 Taproot Spend Binding)
@@ -65,7 +150,7 @@ python3 scripts/verify_wire.py \
 ./rust/target/release/bip32-pq-opt prove \
   --seed 5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4 \
   --path "m/86'/0'/0'/0/0" \
-  --profile pq100 \
+  --profile pq100-strict \
   --sighash deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb \
   --sighash-type 0 \
   --input-index 0 \
@@ -77,142 +162,143 @@ python3 scripts/verify_wire.py \
   --claim spend_claim.json
 ```
 
-> The verifier parses `claim.json` with a strict zero-dependency **RFC-8259 recursive-descent JSON parser** (rejecting duplicate keys, embedded-key spoofing, type mismatches, and trailing bytes) and re-checks the **Lean 4 WHIR union-bound soundness inequalities** (`min_queries_exact` with `round_soundness_margin`, digest size, domain shrinking, `final_vars ∈ 3..=8`, OOD count) on every round to block parameter-downgrade attacks.
+> Both the Rust verifier (`verify`) and the pure-Python verifier (`scripts/verify_wire.py`) run an automated verifier parameter check enforcing published Reed–Solomon proximity and soundness bounds (plus the SHA-256 hash of `vk.bin`) before accepting any proof, blocking parameter-downgrade and key-substitution attacks.
 
-### 4. Reproduce All Benchmarks, Witness-Mutation Audit, Multi-Round ZK Joint-Rank/Unlinkability, Panic-Free Fuzz, Z3 SMT & 86 Lean 4 Theorems
+### 4. Legacy BIP-44/49/84, Multi-UTXO Batching, and Opt-In Reduced Lanes (Claim v3)
 
 ```bash
-# Fast incremental verification loop (~12 s):
+# Legacy reused-address native SegWit (BIP-84) recovery proof + plaintext Hash160/P2WPKH verification:
+./rust/target/release/bip32-pq-opt prove --seed 000102030405060708090a0b0c0d0e0f \
+  --lane bip84 --path "m/84'/0'/0'/0/0" --profile nist64 --out-proof b84.bin --out-claim b84.json
+./rust/target/release/bip32-pq-opt verify --proof b84.bin --claim b84.json
+
+# Native multi-UTXO same-seed batch (mixed change=0 and change=1 outputs in ONE proof):
+./rust/target/release/bip32-pq-opt prove --seed 000102030405060708090a0b0c0d0e0f \
+  --lane batch-bip86 --prefix "m/86'/0'/0'" --batch-leaves "0/0,1/0,0/5,1/12" \
+  --profile nist64 --out-proof batch.bin --out-claim batch.json
+./rust/target/release/bip32-pq-opt verify --proof batch.bin --claim batch.json
+
+# Opt-in POST-ECC-DISABLED reduced lane (refused without --allow-post-ecc-reduced!):
+./rust/target/release/bip32-pq-opt prove --seed 000102030405060708090a0b0c0d0e0f \
+  --lane hardened-xpriv --prefix "m/86'/0'/0'" --profile nist64 \
+  --allow-post-ecc-reduced --out-proof red.bin --out-claim red.json
+./rust/target/release/bip32-pq-opt verify --proof red.bin --claim red.json \
+  --allow-post-ecc-reduced --unhardened "0/0"
+
+# Benchmark ALL single-UTXO, N=1..64 batch, and reduced lanes with full PoW + full hash chains:
+./rust/target/release/bip32-pq-opt bench-lanes --full-pow
+```
+
+### 5. Reproduce Benchmarks, Forgery Tests, Formal Proofs & Differential Checks
+
+```bash
+# Fast incremental verification loop (~4.2 s):
 ./scripts/loop.sh
 
-# Full strict gate (release LTO + FULL PoW + 10-path BIP-86 vectors + 50+ under-constrained witness mutations
-# + 3×16 L1 Fp & L2 F_p5 + SC3 WHIR ZK joint-rank + 16/32/64B even/odd-y E2E matrix + ZK unlinkability
-# + 386+ panic-free fuzz cases + 14 forgery tests + 8 Z3 SMT proofs + 86 Lean 4 theorems, ~22 s):
+# Full strict verification gate (release LTO, full PoW & hash-chain hardening, 10-path BIP-86,
+# Rust unit & zero-knowledge rank tests, Z3 SMT solver checks, 111 Lean 4 theorems,
+# 3-way Lean/Rust/Python differential testing, and pure-Python wire cross-verification):
 ./scripts/loop.sh --strict
 
-# Or run the Lean 4 formal verification & axiom audit directly (< 1 s):
-lake build && lake env lean Bip32PqLean/AxiomCheck.lean
+# Run the Lean 4 proof checker and axiom audit directly:
+./toolkit/scripts/check_lean.sh . --src-dir Bip32PqLean --audit-file Bip32PqLean/AxiomCheck.lean --expected-count 111 --strict-warnings
+
+# Run the 3-way Lean 4 / Rust / Python differential arithmetic & soundness oracle (1,822 vectors, ~25 ms):
+python3 scripts/check_refinement_oracle.py
+
+# Run the pure-Python wire verifier self-test (BIP-86, BIP-84, batch N=4, reduced log_w=17 + 9 negative tests):
+python3 scripts/verify_wire.py --selftest
 ```
 
 ---
 
-## Architecture & Key Cryptographic Innovations
+## How It Works
 
 ```mermaid
 flowchart LR
-    W["Private Witness<br/>(seed, BIP-86 path)<br/>+ OS-CSPRNG Blinds"] --> C["Dedicated BIP-86 Circuit<br/>40,768 R1CS + 224,473 Lookups<br/>(24 Dummy ZK Rows)"]
-    C --> P["1+o(1) HVZK poly_w (2^19 F_p)<br/>16,384 Subcube Blinds (3.1%)<br/>+ CFS17 Masks + Table Mults"]
-    P --> SC1["Gruen eq-Factored SC1<br/>Fp Round-0 Zero-Check (1.5 KB)"]
-    P --> GKR["Gruen ZK 5-ary / 4-ary LogUp-GKR<br/>20 Cyclic Pairs + 8 Masked Layers (7.6 KB)"]
-    SC1 --> SC3["CFS17 Masked Sumcheck 3<br/>Fp Round-0 Linear Dot"]
-    GKR --> SC3
-    SC3 --> WHIR["2-Round Streaming 2^27 WHIR (F_p5)<br/>ARMv8 FEAT_SHA256 / x86 SHA-NI Octopus<br/>4-Wide NEON Montgomery NTT (38.2 KB)"]
-    WHIR --> PRF["~47.4 KB ZK Proof + claim.json<br/>(4.70x < Succinct SOTA, 906 MB RAM)"]
+    W["Private Witness<br/>(BIP-32 seed and derivation path)"] --> C["Dedicated BIP-86 Circuit<br/>(3-bit SHA-512/256 + secp256k1)"]
+    C --> B["Zero-Knowledge Polynomial<br/>Commitment (with random blinding)"]
+    B --> R["R1CS Constraint Check<br/>(Masked Sumcheck)"]
+    B --> L["Lookup Table Proof<br/>(Layered GKR Sumcheck)"]
+    B --> S["Bitwise SHA Proof<br/>(2-Layer Bit-GKR Sumcheck)"]
+    R --> P["Fused WHIR Proximity Proof<br/>(Deduplicated Merkle Proofs +<br/>Sequential Hash-Chain Hardening)"]
+    L --> P
+    S --> P
+    P --> O["Compact Proof + Claim<br/>(50.7 KB NIST64 / 63.9 KB Strict PQ)"]
 ```
 
-1. **Dedicated Algebraic Circuit Instead of General-Purpose zkVM (`rust/src/bip86_full_circuit.rs`, `gadget_sha.rs`, `gadget_secp256k1.rs`):**
-   - **Split Sparse Base-4 SHA-512 / SHA-256 (`T_xor8`, `T_and8`, `T_maj4`)** with **zero-`lo_s` linear rotation elimination**, **fused `h27 = hi2 + hi7` (`S0`) & `h17 = hi1 + hi7` (`s0`) rotation columns** (eliminating `22,341` witness vars), role-specific message-schedule tables, compile-time constant IV/padding propagation, and **24-bit multi-operand carries** (`24 + 24 + 16` = 3 carries/add).
-   - **11-bit Fused Affine Chord `secp256k1` (`T_G8` 8,192-point windowed offset table):** 33 unconditional affine chord additions per scalar multiplication with **offset cancellation** (eliminating point-at-infinity and doubling branches) and **11-bit limb arithmetic** (`24` limbs, exact non-overflow mod KoalaBear $p = 2^{31} - 2^{24} + 1$).
-   - Compresses the entire Full Taproot computation into **`40,768` R1CS constraints** (including 24 block-triangular ZK rows), **`413,591` private witness vars**, and **`224,473` lookups**.
+1. **Dedicated BIP-86 Circuit Instead of a General-Purpose zkVM (`rust/src/bip86_full_circuit.rs`, `sha_bitgkr.rs`, `gadget_secp256k1.rs`):**
+   - Rather than emulating a general-purpose RISC-V processor inside a zkVM, `bip32-pq-opt` encodes BIP-32/BIP-86 derivation directly as a **Rank-1 Constraint System (R1CS)** plus lookup tables and a dedicated bitwise SHA sumcheck over the 31-bit KoalaBear prime field ($p = 2^{31} - 2^{24} + 1$).
+   - All 22 SHA-512 compressions and 2 SHA-256 compressions pack message and state words into compact 3-bit limbs (`24 + 24 + 16` for SHA-512 and `24 + 8` for SHA-256) and prove all bitwise rotations, XORs, Choose/Majority gates, and 3-bit carry range bounds via a parallel 2-layer virtual-bit sumcheck instead of materializing large byte-lookup tables. Fixed-base `secp256k1` scalar multiplication uses an 8-bit windowed precomputed point table with unconditional affine additions and 11-bit limb arithmetic proven never to overflow the KoalaBear field.
+   - The entire Taproot derivation compiles to `25,959` R1CS constraints, `199,222` private witness variables, `58,545` lookup queries, and `10,752` lookup table rows, fitting the entire witness polynomial inside $2^{18} = 262,144$ base-field elements (half the prior witness polynomial size). Legacy BIP-44/49/84 lanes drop further to `179,831` private variables and `44,004` lookups; hardened-account reduced lanes fit inside $2^{17} = 131,072$ elements.
 
-2. **Gruen `eq`-Factored Zero-Knowledge 5-ary / 4-ary `LogUp-GKR` & Small-Field Sumchecks ([ePrint 2023/1284](https://eprint.iacr.org/2023/1284), [ePrint 2024/108](https://eprint.iacr.org/2024/108), [ePrint 2024/1046](https://eprint.iacr.org/2024/1046), `rust/src/spartan_whir.rs`):**
-   - Eliminates the second committed inverse polynomial `poly_hf` and second Merkle tree `tree_h`, saving **~12–16 KB** and cutting prover RAM/time.
-   - Applies **Gruen's `eq`-factoring** combined with separable CFS17 masks across **both Sumcheck 1 (`deg 3 → 2`, 2 `Fp5`s/round)** and **all 8 `LogUp-GKR` layers (`deg 5 → 4` and `6 → 5`)**, saving **`88` `Fp5`s (`1,705 B`)** and ~30% of GKR/SC1 prover work (`LogUp-GKR` = **`7,634 B`**, `R1CS+Lin SC` = **`1,514 B`**).
-   - Runs Round 0 of both Sumcheck 1 and Sumcheck 3 directly in the **base field $\mathbb{F}_p$** (`ePrint 2024/1046`) before promoting to $\mathbb{F}_{p^5} = \mathbb{F}_p[X]/(X^5 + X^2 - 1)$ (`~154.9`-bit extension with zero-scalar-multiplication reduction $X^5 \equiv 1 - X^2$ and 2-mul Frobenius-norm inversion), while skipping redundant $t = 1$ evaluations via the verifier sum relation.
+2. **Full Honest-Verifier Zero-Knowledge (HVZK) with Fused Layered Sumchecks (`rust/src/spartan_whir.rs`, `bitgkr_prover.rs`):**
+   - **Constraint, lookup, and SHA proving:** R1CS constraints are checked via a Spartan zero-check sumcheck, all `secp256k1`/range lookup queries are checked via a 7-layer **Goldwasser–Kalai–Rothblum (GKR)** logarithmic-derivative lookup proof (LogUp-GKR) without an auxiliary lookup-inverse Merkle tree, and all SHA-512/SHA-256 bitwise gates and 3-bit range bounds are proved via a 2-layer virtual-bit sumcheck.
+   - **Direct fusion into WHIR:** Instead of running a separate batched linear sumcheck over all $2^{18}$ witness variables, all linear claims from R1CS, LogUp-GKR, SHA Bit-GKR, and zero-knowledge masks fold directly into Round 0 of WHIR alongside one random witness-evaluation point, saving proof bytes and avoiding a $2^{18}$-element verifier equality-table allocation.
+   - **Zero-knowledge masking:** Every sumcheck uses separable random masking polynomials (Chiesa–Forbes–Spooner masking with Gruen's equality-polynomial factoring), lookup fractions are hidden by cancelling random blinding pairs, SHA bit streams are blinded by 7 randomized R1CS-checked rows plus 128 random 3-bit tail limbs, and the committed witness polynomial mixes structured random blinding blocks with secret-shared mask terms. Full zero-knowledge hiding is audited across all profiles via worst-case randomized linear-algebra rank tests.
 
-3. **Structured 3.125% Subcube Blinding at `log_w = 19` + Streaming 8-Coset `2^27` Commitments ([ePrint 2024/1586](https://eprint.iacr.org/2024/1586), [ePrint 2026/391](https://eprint.iacr.org/2026/391), `rust/src/koala.rs`, `whir_pcs.rs`, `whir_opt.rs`, `sha_hw.rs`):**
-   - Reclaims **`log_w = 19` (`2^19 = 524,288`)** using structured 3.125% subcube blinding inspired by $1 + o(1)$ HVZK-WHIR (`ePrint 2026/391`), validated by multi-round joint-rank verification (`1,024` distributed `16`-element pure OS-CSPRNG $\mathbb{F}_p$ subcubes = `16,384` structured blinds, fitting all `500,910` witness/table/mask slots in `2^19`!). At `log_w = 19`, WHIR unlocks a **2-round `ρ = 1/256 → 1/8192`** schedule (`2^27` = 8 cosets of `2^24`), eliminating an entire Merkle round.
-   - KoalaBear $p = 2^{31} - 2^{24} + 1$ has $|\mathbb{F}_p^\times| / 2^{24} = 127$ (an odd prime) and primitive generator $g = 3$ ($\mathrm{ord}(3^{2^{24}}) = 127$). Because $\gcd(2^k, 127) = 1$ for every $k \ge 0$, squaring $x \mapsto x^2$ is a **bijection** on the 127 disjoint cosets $3^c \cdot H_{24}$ while keeping $-x$ in the exact same coset.
-   - **Streaming coset-by-coset commitment + on-demand queried coset evaluation:** hashes one `2^24` coset at a time (`64 MB` for `Fp`, `320 MB` for `Fp5`) instead of materializing full `537 MB` / `1.34 GB` codewords in RAM, dropping prover Peak RSS to **`906 MB` (`0.88 GB`, `13.2×` lower than SOTA)** while evaluating queried leaves directly from `coeffs` in `< 2 ms`.
-   - **4-wide ARM64 NEON SIMD Montgomery DIF NTT** (with pre-scaled Montgomery twiddles, zero conversion overhead, Lean-verified exact over all $4.5 \times 10^{18}$ pairs), **Octopus merged Merkle trees**, **tight 31-bit/155-bit bit-packing**, and **hardware `FEAT_SHA256` on Apple Silicon / `SHA-NI` on x86_64** (with portable scalar fallback).
+3. **Quantum-Hardened WHIR Polynomial Commitments (`rust/src/whir_pcs.rs`, `transcript.rs`, `octopus_merkle.rs`, `whir_opt.rs`):**
+   - **WHIR proximity testing:** Polynomial openings use WHIR (a Reed–Solomon proximity proof with fast verification), paired with **non-power-of-two evaluation domains** for tighter code rates and **deduplicated multi-query Merkle proofs** that merge shared tree siblings across queries.
+   - **Mixed extension fields:** Because the committed witness lives in the 31-bit base field, sumcheck rounds run in a smaller extension field while WHIR proximity rounds run in a larger extension field, saving proof bytes without compromising algebraic soundness.
+   - **Sequential hash-chain Fiat–Shamir:** In the strict post-quantum profiles (`pq100-strict` and `nist64`), each Fiat–Shamir challenge is derived after a short sequential SHA-256 hash chain salted with the transcript state. Forcing sequential hashing between rounds prevents a quantum attacker from speeding up challenge grinding with Grover's algorithm.
+   - **Automated parameter firewall:** Both the Rust and Python verifiers enforce an automated verifier parameter check grounded in published Reed–Solomon proximity bounds (Ben-Sasson, Carmon, Haböck, Kopparty & Saraf, 2025).
 
-4. **Exact Byte Breakdown (`pq100`, `47,358 B`, True ZK + FULL PoW, `> 136`-bit $\mathbb{F}_{p^5}$ field):**
-   - Octopus Merged Merkle siblings: `17,448 B` (`36.8%`)
-   - 31-bit / 155-bit packed leaf cosets: `15,252 B` (`32.2%`)
-   - Gruen-masked ZK 5-ary / 4-ary `LogUp-GKR` (8 layers): `7,634 B` (`16.1%`)
-   - Final clear polynomial (`2^8` $\mathbb{F}_{p^5}$ elems): `4,960 B` (`10.5%`)
-   - Gruen-masked R1CS Zero-Check + Linear Sumcheck: `1,514 B` (`3.2%`)
-   - Roots, OOD samples, PoW nonces, framing: `550 B` (`1.2%`)
+4. **Precomputed Compact Verifier Key (`vk.bin`) & Independent Python Cross-Verifier (`rust/src/vk.rs`, `scripts/verify_wire.py`):**
+   - `vk-export` strips witness values and builder-side hash maps into a single 28.3 MB SHA-256-authenticated verifier key (`vk.bin`) loaded directly into memory, reducing cold CLI verification peak RAM from `180 MB` to `39.2–40.7 MB` (`~4.5×` less memory, `~12 ms` load time).
+   - `scripts/verify_wire.py` independently parses and verifies real `proof.bin`, `claim.json`, and `vk.bin` files across both classical and post-quantum profiles using only the Python 3 standard library.
+
+For the underlying extension fields, lookup-table decompositions, masking equations, binary key layout, and complete parameter matrix, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 
-## Security Model, Zero-Knowledge & Verification Boundaries
+## Formal Verification (`111/111` Lean 4 Theorems + Z3 SMT + 3-Way Differential Testing)
 
-> **Research Prototype Disclaimer:** `bip32-pq-opt` is an unaudited research implementation of a custom STARK prover and verifier. Do not use it to custody or authorize production Bitcoin funds without an independent cryptographic and implementation audit.
+All formal proofs live in [`Bip32PqLean/`](Bip32PqLean/) in **pure Lean 4** (zero Mathlib dependency). Every theorem is audited automatically by [`Bip32PqLean/AxiomCheck.lean`](Bip32PqLean/AxiomCheck.lean) to guarantee **no unproved assumptions (`sorry`)**, **no trusted evaluator escape hatches**, **zero compiler warnings**, and **standard Lean axioms only**:
 
-### 1. True Zero-Knowledge Witness Hiding & Secret Hygiene (`rust/src/rng.rs`, `bip32.rs`, `spartan_whir.rs`, `whir_pcs.rs`, `bip86_full_circuit.rs`, `cli.rs`)
-Every proof samples fresh entropy from the OS CSPRNG (`/dev/urandom` on Unix/macOS, `BCryptGenRandom` on Windows, seeded into a SHA-256 CTR-DRBG), wipes sensitive prover buffers (`seed`, derived BIP-32 keys & intermediate HMAC arrays, `cs.z`, `poly_w`, `CfsMask` on `Drop`, `logup_blind_mr`, WHIR folded polynomials, and `ZkRng` state on `Drop`) via `write_volatile` + `SeqCst` compiler fences, and blinds all four information channels:
-- **R1CS evaluations `(v_a, v_b, v_c)`:** 24 block-triangular dummy R1CS constraints (`8` rows $a_k \cdot 0 = 0$, `8` rows $0 \cdot b_k = 0$, `8` rows $1 \cdot c_k = c_k$) form a full-rank linear mask on $(v_a, v_b, v_c) \in \mathbb{F}_{p^5}^3$ (rank-deficiency failure probability $< 3/p^4 < 2^{-120}$) with zero impact on real-constraint soundness.
-- **Sumchecks (Gruen SC1, all 8 Gruen LogUp-GKR layers, SC3):** Every sumcheck uses **Chiesa–Forbes–Spooner (CFS17) separable masking polynomials** $R(X_0, \dots, X_{m-1}) = a_0 + \sum_{i,j} c_{i,j} X_i^j$ committed inside `poly_w` and opened via Sumcheck 3 / WHIR sparse linear batching. SC1 and all 8 `LogUp-GKR` layers compose CFS17 directly with **Gruen's `eq`-factoring** ($\sum_x \mathrm{eq}(\tau, x)(F(x) + \rho R(x))$ with $S_R(\tau) = a_0 + \sum_i (\sum_j c_{i,j})\tau_i$ and nonzero $\tau_i$), with exact hypercube-sum, `eq`-weighted sum, round-sum, and round-folding identities formally proven in Lean 4.
-- **LogUp-GKR top fractions & intermediate layer claims:** 20 fresh cyclic cancelling pairs $(+m_i/(\beta - r_i),\,-m_i/(\beta - r_i))$ span all 4 top subtrees (`0↔1, 1↔2, 2↔3, 3↔0`) and all 5 bottom lanes (proven in Lean 4 to cancel identically to zero).
-- **WHIR polynomial & multi-round openings (`poly_w`, `log_w = 19`):** Uses **structured 3.125% subcube blinding inspired by $1 + o(1)$ HVZK-WHIR (`ePrint 2026/391`), validated by multi-round joint-rank verification** (rather than worst-case MDS mask oracles): `poly_w` (`2^19 = 524,288` $\mathbb{F}_p$s) is partitioned into `1,024` slices of `512` $\mathbb{F}_p$s, each reserving one `16`-element pure OS-CSPRNG $\mathbb{F}_p$ subcube (`16,384` structured blinds, plus all unused tail slots randomized → `23,576` total blinds) placed via `b(c) = (j + s*(j>>3) + (s>>1)*(j>>6)) & 7`, `q(c) = ((c>>5) + s) & 3`. `verify_whir_zk_joint_rank` runs **both** Layer-1 exact Gaussian elimination over $\mathbb{F}_p$ (Round-0 orthogonal cosets + Round-0 internal folding sumchecks + Round-0 OOD + `SC3` `poly_w(r_w)` restricted to the `11,264`-dim $\mathbb{F}_p$ kernel orthogonal to `f_1`) **and** Layer-2 exact multi-round Gaussian elimination over $\mathbb{F}_{p^5}$ (Round-0 quarter-folded consistency + `SC3` `poly_w(r_w)` + all intermediate/final orthogonal cosets + all WHIR internal folding sumchecks + all OOD evaluations + `FinalPoly` across all `1,024` `f_1` blind columns) over **16 independent randomized query/challenge trials per profile**, confirming 100% full row rank across all 3 profiles and slow-CPU schedules. *(Note: the prover is not constant-time against local cache-timing side channels on shared hosts.)*
-
-### 2. Soundness Components (Query-Round vs. Extension Field vs. QROM)
-- **WHIR query-round soundness:** Every round enforces `eff_target = target_bits + ceil(log2(R)) + (1 if Johnson else 0)` (`102` bits/round for 2-round `pq100`; `130` bits/round for 2-round `cl128`; `130` bits/round for 3-round `cap128`), covering both the multi-round union bound and a $+1$-bit Johnson proximity-radius slack.
-- **True `> 136`-bit (`~136.7`-bit) extension-field soundness (machine-checked in Lean 4):** Interactive challenges live in the KoalaBear quintic extension $\mathbb{F}_{p^5} = \mathbb{F}_p[X]/(X^5 + X^2 - 1)$ ($|\mathbb{F}_{p^5}| = p^5 \approx 2^{154.94}$, irreducibility machine-checked in `KoalaBear.lean` via Rabin's criterion and explicit Bézout certificates). Accounting for Schwartz–Zippel degrees across every interactive step (`SC1 + 8 Gruen LogUp-GKR layers + LogUp batching over 309k entries + SC3 + WHIR folding/OOD`) is machine-checked directly in Lean 4 (`koala_ext5_interactive_soundness_gt_136`, proving `> 136` bits, ~`136.7` bits; plus `koala_ext5_ood2_soundness_gt_270` proving `> 270` bits for $s = 2$ OOD samples over $\mathbb{F}_{p^5} \setminus \mathbb{F}_p$). Consequently, **all three profiles (`pq100`, `cl128`, `cap128`) exceed their stated end-to-end interactive soundness targets** with `+8.7` bits of extension-field margin above 128 bits!
-- **Transcript & OOD hygiene:** Spartan, LogUp-GKR, and WHIR share a **single chained SHA-256 Fiat–Shamir transcript** that absorbs the full `WhirConfig`. Out-of-domain sample points are explicitly rejection-sampled into $\mathbb{F}_{p^5} \setminus \mathbb{F}_p$, guaranteeing $z_{\text{ood}} \notin L \subset \mathbb{F}_p$.
-- **Hash tree & QROM caveats:** Standard QROM Fiat–Shamir and BHT quantum collision caveats ($\sim 85$-bit collision vs. $128$-bit Grover preimage for 256-bit SHA-256) apply as in any SHA-256 STARK. Internal 2-to-1 Davies–Meyer Merkle nodes use a nothing-up-my-sleeve domain-separated IV (`MERKLE_NODE_IV = SHA256("bip32-pq-opt:merkle-node:v1") ≠ SHA256_IV`, runtime self-checked on startup and proven in Lean 4), while leaves use padded SHA-256 with tags `0x01`/`0x02`.
-
-### 3. Formal Verification & Automated Security Audit Scope (`86/86` Lean 4 Theorems + `8/8` Z3 SMT)
-The **86 pure Lean 4 theorems** and **8 Z3 SMT bit-vector proofs** machine-check the *mathematical specifications, arithmetic bounds, algebraic identities, $\mathbb{F}_{p^5}$ irreducibility & Frobenius tables, composed $\mathbb{F}_{p^5}$ `> 136`-bit Schwartz–Zippel soundness bound, structured subcube ZK blinding invariants, Gruen `eq`-factored & standard CFS17 sumcheck exactness, and WHIR query inequalities* (zero `sorry`, zero `native_decide`, zero Mathlib). They do **not** extract, synthesize, or formally prove semantic equivalence of the Rust implementation itself — the Rust prover, circuit, and verifier (compiled with **zero warnings** under `RUSTFLAGS="-D warnings"` and no `#![allow(dead_code)]`) are validated by:
-- **Independent zero-dependency Python 3 wire & crypto verifier ([`scripts/verify_wire.py`](scripts/verify_wire.py)):** independently parses `claim.json` (rejecting duplicate keys and WHIR query downgrades) and `proof.bin` byte-for-byte (canonical 31-bit KoalaBear unpacking, zero trailing bytes), replays the chained SHA-256 Fiat–Shamir transcript, and independently verifies Gruen `SC1`, all 8 Gruen `LogUp-GKR` layers (`Q_top ≠ 0` and top rational sum `= 0`), `SC3` wire/transcript replay, and the entire WHIR opening proof (OOD domain disjointness, PoW grinding, `MERKLE_NODE_IV` Octopus Merkle paths, bit-reversed coset folding, `FinalPoly` STIR checks, and the final WHIR inner product including the `R_sc3` sparse linear check); only the `40,768`-row R1CS sparse matrix evaluation `M(r_w)` remains verified by the Rust verifier.
-- **Deterministic BIP-32/BIP-86 cross-checks & expanded E2E matrix:** 10 official BIP-86 reference double-and-add cross-checks plus witness-oblivious E2E `prove`/`verify` coverage across `16`, `32`, and `64`-byte seeds, `change ∈ {0, 1}`, non-zero hardened `coin'`/`account'`, max unhardened index `2^31 - 1`, and **both even and odd `P5.y` parities**.
-- **50+ under-constrained witness-mutation audit:** systematically perturbs critical internal witness wires (single-wire and correlated multi-wire attacks across seed, path bytes, SHA-256, SHA-512 carries/words, `< SECP_N`, BIP-32 `mod n` quotient/limbs, `secp256k1` 11-bit limbs/chords/`< SECP_P`, even-$y$ normalization, TapTweak, final `Q`) while keeping the 72-byte public journal fixed — asserting 100% R1CS/LogUp rejection.
-- **Full Layer-1 `Fp` + Layer-2 `F_{p^5}` multi-round WHIR ZK joint-rank & unlinkability audits:** exact Layer-1 $\mathbb{F}_p$ kernel Gaussian elimination AND Layer-2 multi-round $\mathbb{F}_{p^5}$ Gaussian elimination (including `SC3` `poly_w(r_w)`, all coset openings, WHIR internal sumchecks, OOD evaluations, and `FinalPoly`) across **16 independent randomized query/challenge trials per profile** (validated on both fast Apple Silicon and slow-CPU `12/25/100 M/s` x86_64 schedules) plus proof-level unlinkability assertions.
-- **386+ `catch_unwind` panic-freedom fuzz cases + 14 adversarial forgery/tamper tests:** feeds `258` malformed, truncated, oversized (`256 KB` `0xFF`), `0xFFFF_FFFF`-length-prefixed, and bit-flipped `proof.bin` buffers plus `128+` malformed/oversized/integer-overflow/duplicate-key/spoofed `claim.json` inputs into the verifier and RFC-8259 parser — asserting zero panics and 100% clean rejection.
-
-### 4. Benchmark & Comparison Caveats vs. `roasbeef/bip32-pq-zkp`
-- **Fixed circuit vs. zkVM:** `bip32-pq-opt` uses a dedicated algebraic circuit fixed to the 5-component BIP-86 path (`m/86'/coin'/account'/change/index`), whereas `roasbeef/bip32-pq-zkp` executes inside the general-purpose RISC Zero zkVM (which easily supports arbitrary derivation paths or custom spending policies).
-- **Hardware comparison:** Proving wall-clock speed (`1.19–1.50 s` CPU-only on an 18-core Apple M5 Pro) is compared against `roasbeef/bip32-pq-zkp`'s published Apple Silicon Metal GPU numbers; **proof size (`4.70×` smaller)** and **peak RAM (`13.2×` lower, `< 1 GB`)** are hardware-independent.
-- **Public seed length:** `seed_len_bytes` (`16..=64`) is public in `claim.json` (standard BIP-39 seeds are uniformly 64 bytes).
-
----
-
-## Formal Verification (`86/86` Lean 4 Theorems + `8/8` Z3 SMT)
-
-All formal proofs live in [`Bip32PqLean/`](Bip32PqLean/) in **pure Lean 4** (zero Mathlib, `< 1 s` full check), audited by [`Bip32PqLean/AxiomCheck.lean`](Bip32PqLean/AxiomCheck.lean) to guarantee **zero `sorry`**, **zero `native_decide` (`Lean.ofReduceBool`)**, and **standard axioms only** (`propext`, `Classical.choice`, `Quot.sound`):
+> [!NOTE]
+> **Scope:** these theorems verify arithmetic building blocks and parameter bounds. They are not an end-to-end soundness or zero-knowledge proof of the protocol, and they do not verify the Rust code. See [Limitations & Open Questions](#limitations--open-questions).
 
 | Module | What Is Machine-Checked |
 | :--- | :--- |
-| [`KoalaBear.lean`](Bip32PqLean/KoalaBear.lean) | `KOALA_P` 2-adicity, `w24` order `2^24`, **Rabin irreducibility certificate + explicit Bézout witnesses for $\mathbb{F}_{p^5} = \mathbb{F}_p[X]/(X^5 + X^2 - 1)$**, **exact verification of `FROB1`/`FROB2` Frobenius tables**, **multi-coset generator order `127` + universal squaring injectivity `∀ k`**, **universal exactness of full-`u64` ARM64 `umulh` Barrett reduction (`∀ x < 2^64`) & 4-term non-overflow**, and **universal exactness & non-overflow of 4-wide NEON Montgomery `montMul` over all $4.5 \times 10^{18}$ pairs** |
-| [`LogUpGkr.lean`](Bip32PqLean/LogUpGkr.lean) | Exact equivalence of prefix/suffix `eval_frac_gate::<4>` & `eval_frac_gate::<5>` with nested rational addition, exact non-zero denominator propagation (`Q_top ≠ 0 ⇔ ∀ j, q_j ≠ 0`), and **exact cancellation & sum invariance of cyclic ZK LogUp blinding pairs** |
-| [`SparseBase4.lean`](Bip32PqLean/SparseBase4.lean) | 11-bit fused `secp256k1` chord non-overflow, `SECP_P` 11-bit decomposition & `< SECP_P`, 24-bit SHA-512 & 16-bit SHA-256 carry non-overflow, zero-`lo_s` rotation elimination, **fused SHA-512 `h27` (`S0`) & `h17` (`s0`) rotation column identities**, `T_and8` exactness |
-| [`FieldSecp256k1.lean`](Bip32PqLean/FieldSecp256k1.lean) & [`Bip86Spec.lean`](Bip32PqLean/Bip86Spec.lean) | `G` on `secp256k1`, modular witness soundness, chord slope uniqueness, **`< SECP_N` complement soundness, BIP-32 `mod SECP_N` scalar addition, nonzero scalar witness soundness**, 8×32 windowed offset cancellation & non-collision, Taproot even-$y$ normalization |
-| [`WhirSoundness.lean`](Bip32PqLean/WhirSoundness.lean) & [`GeneratedCert.lean`](Bip32PqLean/GeneratedCert.lean) | QROM/ROM Johnson & Capacity soundness bounds, **multi-round union-bound + Johnson slack margin**, **composed $\mathbb{F}_{p^5}$ Schwartz–Zippel soundness (`> 136` bits interactive, `> 270` bits for `s = 2` OOD samples)**, Octopus merged Merkle upper bound, **`log_w = 19` structured 3.125% subcube blinding alignment, injectivity, disjointness, pairwise-distinct `f_1` folding (`∀ k_0 ∈ 4..=8`) & multi-round joint-rank capacity margins**, **Gruen `eq`-factored + standard CFS17 separable sumcheck exactness**, **`MERKLE_NODE_IV ≠ SHA256_IV`**, and auto-emitted certificates for every active WHIR schedule |
+| [`KoalaBear.lean`](Bip32PqLean/KoalaBear.lean) & [`Primality.lean`](Bip32PqLean/Primality.lean) | Primality proofs for KoalaBear and `secp256k1` moduli, multiplicative subgroup and non-power-of-two coset disjointness across every folding round, exactness of fast 64-bit modular field multiplication across all input pairs, and irreducibility of the base extension field |
+| [`ShaBitGkr.lean`](Bip32PqLean/ShaBitGkr.lean) | Exactness of 3-bit Lagrange bit-unpacking polynomials, unconditional 3-bit range-polynomial soundness over KoalaBear, top-limb truncation bounds for SHA-512/SHA-256, exactness of arithmetic 3-way XOR / Choose / Majority gates, 3-bit carry non-overflow, SC3-Fusion one-step folding, shared-change Boolean mux soundness, 10-bit bijective subcube permutation for `log_w = 17` and `log_w ≥ 20`, and Claim v3 reduced-vs-full-ZK flag disjointness |
+| [`ZeroGapQrom.lean`](Bip32PqLean/ZeroGapQrom.lean) | Irreducibility of the larger extension fields used in strict post-quantum profiles, quantum parallel-query hash-chain work bounds, disproof of unsafe PoW-before-chain ordering, single-block SHA-256 hash-chain framing, quantum Merkle collision regimes, and the complete verifier parameter check for published Reed–Solomon proximity bounds (including degree-9 SHA bit-unpacking sumcheck bounds) |
+| [`TranscriptFraming.lean`](Bip32PqLean/TranscriptFraming.lean) & [`HvzkMask.lean`](Bip32PqLean/HvzkMask.lean) | Byte-level injectivity and domain separation across all Fiat–Shamir transcript messages, plus full-rank zero-knowledge hiding and lookup blinding cancellation |
+| [`LogUpGkr.lean`](Bip32PqLean/LogUpGkr.lean) & [`SparseBase4.lean`](Bip32PqLean/SparseBase4.lean) | Equivalence of the batched lookup fraction gates and non-zero denominator propagation, non-overflow bounds for 11-bit `secp256k1` arithmetic and 24-bit SHA-512 carries, and soundness of SHA rotation optimizations |
+| [`FieldSecp256k1.lean`](Bip32PqLean/FieldSecp256k1.lean) & [`Bip86Spec.lean`](Bip32PqLean/Bip86Spec.lean) | Generator point validity on `secp256k1`, modular witness soundness, chord-addition uniqueness, windowed-table offset cancellation without point collisions, and Taproot even-$y$ normalization |
+| [`WhirSoundness.lean`](Bip32PqLean/WhirSoundness.lean) & [`GeneratedCert.lean`](Bip32PqLean/GeneratedCert.lean) | Classical and post-quantum WHIR query-soundness bounds, deduplicated Merkle sibling bounds, and auto-generated machine-checked parameter certificates for all active profiles |
+| [`RefinementOracle.lean`](Bip32PqLean/RefinementOracle.lean) | Compiled Lean 4 reference evaluator differentially tested bit-for-bit against Rust and pure Python across `1,822` boundary and random vectors (`scripts/check_refinement_oracle.py`, ~25 ms) |
 
-In addition, [`scripts/z3_check.py`](scripts/z3_check.py) proves **8 SMT bit-vector identities** UNSAT in `< 0.2 s` covering current circuit gadgets: SHA-512 `Ch`/`Maj`, 24-bit `T_u3` carry & `24+24+16` reconstruction, 11-bit `SECP_P` complement (`< SECP_P`) & chord carry non-overflow, `< SECP_N` complement, BIP-32 `mod SECP_N` 1-bit quotient, and fused `h27`/`h17` rotation columns.
+> **Real Bugs Caught During Formal Verification & Zero-Knowledge Auditing:**
+> 1. **SHA-512 Carry Range Wrap-Around:** Range-checking 24-bit carries as full bytes (`0..255`) passed every honest test vector, but the Lean non-overflow proof caught that a carry of `127` wraps modulo the 31-bit KoalaBear prime (`127 · 2^24 ≡ -1 mod p`). Tightening carries to 3 bits (`0..7`) closed the soundness hole.
+> 2. **Round-0 Zero-Knowledge Masking Residual:** Automated Gaussian-elimination rank auditing caught that an unsplit constant mask term left a small Round-0 sumcheck residual outside the polynomial blinding space. Secret-sharing that constant term across 19 zero-sum positions eliminated the residual (exact full-rank hiding across all profiles) at zero extra proof bytes.
 
 ---
 
 ## Repository Layout
 
-```text
-.
-├── .github/workflows/ci.yml    # Automated Rust, CLI matrix/Python wire verifier/ZK/panic-free/tamper/JSON-spoof, Z3 SMT & Lean 4 CI
-├── Bip32PqLean.lean            # Lean 4 library root
-├── Bip32PqLean/                # 86 pure Lean 4 soundness & ZK invariant proofs + AxiomCheck.lean
-├── rust/
-│   ├── Cargo.toml              # Zero external crate dependencies
-│   └── src/                    # ZK prover, verifier, RFC-8259 CLI, OS-CSPRNG, SHA/secp256k1 gadgets, WHIR PCS & optimizer
-├── scripts/
-│   ├── loop.sh / loop.py       # One-command incremental & strict FULL-PoW verification harness
-│   ├── verify_wire.py          # Zero-dependency standalone Python 3 wire, transcript, SC1/LogUp-GKR & WHIR verifier
-│   └── z3_check.py             # 8 Z3 SMT bit-vector soundness checks
-├── lakefile.lean               # Pure Lean 4 project config (no Mathlib)
-├── lean-toolchain              # Pinned Lean 4 toolchain
-└── LICENSE                     # MIT
-```
+- [`rust/src/`](rust/src/) — Zero-dependency Rust prover, verifier, compact `vk.bin` codec, CLI, cryptographic gadgets, WHIR polynomial commitment, and parameter optimizer
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Deep technical protocol specification, complete profile matrix, and cryptographic glossary
+- [`Bip32PqLean/`](Bip32PqLean/) — 111 pure Lean 4 soundness theorems, automated axiom audit, and compiled differential oracle
+- [`scripts/`](scripts/) — Incremental/strict verification harness (`loop.sh`, `loop.py`), Z3 SMT check (`z3_check.py`), pure-Python wire cross-verifier (`verify_wire.py`), and 3-way differential oracle runner (`check_refinement_oracle.py`)
+- [`toolkit/`](toolkit/) — Standalone Lean 4 audit modules (`AxiomAudit`, `TranscriptFraming`, `WideScalarBias`, `P521OrderPrimeCert`) and verification scripts (`check_lean.sh`, `check_hygiene.py`)
+- [`JOURNAL.md`](JOURNAL.md) — Chronological engineering log, milestones, disproved directions, and formal-audit history
 
 ## Key References
 
-- Laolu Osuntokun (`roasbeef`), [`bip32-pq-zkp`](https://github.com/roasbeef/bip32-pq-zkp) — Post-quantum BIP-32/BIP-86 Taproot wallet rescue benchmark & `claim.json` spec
+- Delving Bitcoin, *"Post-Quantum Recovery Framework"* (thread [#3099](https://delvingbitcoin.org/t/3099)) — Era 1/Era 2 recovery framing, commit/reveal designs (`DropKick`, `SHRINC-ray`), and UTXO exposure analysis (`duncan0k/btc-exposure-index`)
+- Laolu Osuntokun (`roasbeef`), [`bip32-pq-zkp`](https://github.com/roasbeef/bip32-pq-zkp) — Post-quantum BIP-32/BIP-86 Taproot wallet rescue benchmark, reduced variants, and `claim.json` specification
+- Blockstream Research, [`voleith-minikey`](https://github.com/BlockstreamResearch/voleith-minikey) — VOLE-in-the-Head post-quantum Bitcoin key/BIP-32 recovery proofs (`25–53 KiB` for 1-hop non-EC statements)
 - Gal Arnon, Alessandro Chiesa, Giacomo Fenzi, Eylon Yogev, *"WHIR: Reed–Solomon Proximity Testing with Super-Fast Verification"* ([ePrint 2024/1586](https://eprint.iacr.org/2024/1586))
+- Gal Arnon, Alessandro Chiesa, Giacomo Fenzi, Eylon Yogev, *"STIR: Reed–Solomon Proximity Testing with Fewer Queries"* ([ePrint 2024/390](https://eprint.iacr.org/2024/390))
+- Eli Ben-Sasson, Dan Carmon, Ulrich Haböck, Swastik Kopparty, Shubhangi Saraf, *"On Proximity Gaps for Reed–Solomon Codes"* ([ePrint 2025/2055](https://eprint.iacr.org/2025/2055))
 - Alessandro Chiesa, Giacomo Fenzi, Guy Weissenberg, *"Zero-Knowledge IOPPs for Constrained Interleaved Codes"* ([ePrint 2026/391](https://eprint.iacr.org/2026/391))
-- Angus Gruen, *"Some Improvements for the PIOP for ZeroCheck"* ([ePrint 2024/108](https://eprint.iacr.org/2024/108))
-- Suyash Bagad, Yuval Domb, Justin Thaler, *"The Sum-Check Protocol over Fields of Small Characteristic"* ([ePrint 2024/1046](https://eprint.iacr.org/2024/1046))
-- Shahar Papini & Ulrich Haböck, *"Improving logarithmic derivative lookups using GKR"* ([ePrint 2023/1284](https://eprint.iacr.org/2023/1284))
 - Alessandro Chiesa, Michael A. Forbes, Nicholas Spooner, *"A Zero Knowledge Sumcheck and its Applications"* ([ePrint 2017/305](https://eprint.iacr.org/2017/305))
+- Angus Gruen, *"Some Improvements for the PIOP for ZeroCheck"* ([ePrint 2024/108](https://eprint.iacr.org/2024/108))
+- Shahar Papini, Ulrich Haböck, *"Improving logarithmic derivative lookups using GKR"* ([ePrint 2023/1284](https://eprint.iacr.org/2023/1284))
 - Srinath Setty, *"Spartan: Efficient and general-purpose zkSNARKs without trusted setup"* ([ePrint 2019/550](https://eprint.iacr.org/2019/550))
+- Shafi Goldwasser, Yael Tauman Kalai, Guy N. Rothblum, *"Delegating Computation: Interactive Proofs for Muggles"* (STOC 2008)
+- Kai-Min Chung, Serge Fehr, Yu-Hsuan Huang, Tai-Ning Liao, *"On the Compressed-Oracle Technique, and Post-Quantum Security of Proofs of Sequential Work"* (EUROCRYPT 2021, [ePrint 2020/1305](https://eprint.iacr.org/2020/1305))
 
 ## License
 

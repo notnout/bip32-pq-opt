@@ -50,7 +50,7 @@ impl U256 {
         U256([w0, w1, w2, w3])
     }
 
-    pub fn to_be_bytes(&self) -> [u8; 32] {
+    pub fn to_be_bytes(self) -> [u8; 32] {
         let mut out = [0u8; 32];
         out[0..8].copy_from_slice(&self.0[3].to_be_bytes());
         out[8..16].copy_from_slice(&self.0[2].to_be_bytes());
@@ -59,7 +59,7 @@ impl U256 {
         out
     }
 
-    pub fn to_le_bytes(&self) -> [u8; 32] {
+    pub fn to_le_bytes(self) -> [u8; 32] {
         let mut out = [0u8; 32];
         for i in 0..4 {
             out[8 * i..8 * i + 8].copy_from_slice(&self.0[i].to_le_bytes());
@@ -141,7 +141,7 @@ impl U256 {
     }
 
     /// Extract 16 little-endian 16-bit limbs (for ZK non-native arithmetic).
-    pub fn to_limbs16(&self) -> [u16; 16] {
+    pub fn to_limbs16(self) -> [u16; 16] {
         let mut out = [0u16; 16];
         for i in 0..4 {
             out[4 * i] = (self.0[i] & 0xFFFF) as u16;
